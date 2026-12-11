@@ -36,7 +36,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -111,6 +113,11 @@ private fun readPermission() =
     if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES
     else Manifest.permission.READ_EXTERNAL_STORAGE
 
+/** Needed (with media management) for Android to skip its "Allow…?" prompt. Comes with photo access, no dialog. */
+private fun hasMediaLocation(ctx: Context) =
+    ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_MEDIA_LOCATION) ==
+        PackageManager.PERMISSION_GRANTED
+
 private fun hasReadAccess(ctx: Context) =
     ContextCompat.checkSelfPermission(ctx, readPermission()) == PackageManager.PERMISSION_GRANTED
 
@@ -163,11 +170,50 @@ fun GifFixerScreen(vm: MainViewModel) {
         ActivityResultContracts.StartIntentSenderForResult()
     ) { vm.onWriteResult(it.resultCode == Activity.RESULT_OK) }
 
+    // Android's "Allow GIF Fixer to modify…?" prompt can be skipped once media management is on.
+    var canManageMedia by remember { mutableStateOf(MediaAccess.canManage(ctx)) }
+    var offerManageMedia by remember { mutableStateOf(false) }
+    var afterManageMedia by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val manageMediaSettings = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        canManageMedia = MediaAccess.canManage(ctx)
+        afterManageMedia?.invoke()
+        afterManageMedia = null
+    }
+    fun openManageMedia() {
+        try {
+            manageMediaSettings.launch(
+                Intent(Settings.ACTION_REQUEST_MANAGE_MEDIA, Uri.parse("package:${ctx.packageName}"))
+            )
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(ctx, "Not available on this phone", Toast.LENGTH_SHORT).show()
+            afterManageMedia?.invoke()
+            afterManageMedia = null
+        }
+    }
+    /** Offers "stop asking" once, before the first fix; then fixes. */
+    fun askToFix(items: List<MediaItem>) {
+        if (MediaAccess.canOffer && !MediaAccess.canManage(ctx) && !MediaAccess.wasOffered(ctx)) {
+            MediaAccess.setOffered(ctx)
+            afterManageMedia = { vm.requestFix(items) }
+            offerManageMedia = true
+        } else {
+            vm.requestFix(items)
+        }
+    }
+
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         hasAccess = hasReadAccess(ctx)
+        canManageMedia = MediaAccess.canManage(ctx)
         vm.checkForUpdate() // each time the app comes to the foreground, at most once a minute
     }
-    LaunchedEffect(hasAccess) { if (hasAccess && !state.scannedOnce) vm.scan() }
+    val locationLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    LaunchedEffect(hasAccess) {
+        // Apps updated from 1.0.1 have photo access but not this yet; it is granted without a dialog.
+        if (hasAccess && !hasMediaLocation(ctx)) locationLauncher.launch(Manifest.permission.ACCESS_MEDIA_LOCATION)
+        if (hasAccess && !state.scannedOnce) vm.scan()
+    }
     LaunchedEffect(state.pendingRequest) {
         state.pendingRequest?.let {
             vm.requestLaunched()
@@ -200,7 +246,7 @@ fun GifFixerScreen(vm: MainViewModel) {
             if (hasAccess && tab == 0 && state.toFix.isNotEmpty()) {
                 Surface(tonalElevation = 3.dp) {
                     Button(
-                        onClick = { vm.requestFix(state.toFix) },
+                        onClick = { askToFix(state.toFix) },
                         enabled = !state.fixing && !state.scanning,
                         modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(16.dp),
                     ) {
@@ -219,7 +265,7 @@ fun GifFixerScreen(vm: MainViewModel) {
             }
             if (!hasAccess) {
                 AccessCard(
-                    onAllow = { permLauncher.launch(arrayOf(readPermission())) },
+                    onAllow = { permLauncher.launch(arrayOf(readPermission(), Manifest.permission.ACCESS_MEDIA_LOCATION)) },
                     onSettings = {
                         ctx.startActivity(
                             Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
@@ -233,16 +279,53 @@ fun GifFixerScreen(vm: MainViewModel) {
                     if (on && Build.VERSION.SDK_INT >= 33) notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                     else vm.setWatch(on)
                 }
+                if (MediaAccess.canOffer && !canManageMedia) StopAskingRow(onTurnOn = ::openManageMedia)
                 TabRow(selectedTabIndex = tab) {
                     Tab(selected = tab == 0, onClick = { tab = 0 },
                         text = { Text("To fix (${state.toFix.size})") })
                     Tab(selected = tab == 1, onClick = { tab = 1 },
                         text = { Text("Fixed (${state.history.count { it.ok }})") })
                 }
-                if (tab == 0) ToFixList(state, onOpen = { openMedia(ctx, it) }, onFix = { vm.requestFix(listOf(it)) })
+                if (tab == 0) ToFixList(state, onOpen = { openMedia(ctx, it) }, onFix = { askToFix(listOf(it)) })
                 else FixedList(state.history, onOpen = { openMedia(ctx, Uri.parse(it)) }, onClear = vm::clearHistory)
             }
         }
+    }
+
+    if (offerManageMedia) {
+        val notNow = {
+            offerManageMedia = false
+            afterManageMedia?.invoke()
+            afterManageMedia = null
+        }
+        AlertDialog(
+            onDismissRequest = notNow,
+            title = { Text("Stop asking each time?") },
+            text = { Text("Turn on media management for GIF Fixer on the next screen.") },
+            confirmButton = {
+                TextButton(onClick = { offerManageMedia = false; openManageMedia() }) { Text("Open settings") }
+            },
+            dismissButton = { TextButton(onClick = notNow) { Text("Not now") } },
+        )
+    }
+}
+
+@Composable
+private fun StopAskingRow(onTurnOn: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("Fix without asking", style = MaterialTheme.typography.bodyLarge)
+            Text(
+                "Android asks before each fix. Turn on media management to skip it.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        FilledTonalButton(onClick = onTurnOn) { Text("Turn on") }
     }
 }
 
@@ -336,7 +419,7 @@ private fun ToFixList(state: UiState, onOpen: (Uri) -> Unit, onFix: (MediaItem) 
                 ),
                 onClick = { onOpen(item.uri) },
                 trailing = {
-                    TextButton(onClick = { onFix(item) }, enabled = !state.fixing) { Text("Fix") }
+                    FilledTonalButton(onClick = { onFix(item) }, enabled = !state.fixing) { Text("Fix") }
                 },
             )
         }
@@ -345,6 +428,7 @@ private fun ToFixList(state: UiState, onOpen: (Uri) -> Unit, onFix: (MediaItem) 
 
 @Composable
 private fun FixedList(history: List<FixRecord>, onOpen: (String) -> Unit, onClear: () -> Unit) {
+    val ctx = LocalContext.current
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp)) {
         if (history.isEmpty()) {
             item { EmptyNote("Files you fix will be listed here.") }
@@ -358,15 +442,16 @@ private fun FixedList(history: List<FixRecord>, onOpen: (String) -> Unit, onClea
         items(history, key = { it.uri + it.fixedAt }) { r ->
             val (status, color) = when {
                 !r.ok -> "Couldn't fix: ${r.error}" to MaterialTheme.colorScheme.error
-                r.datesKept -> "✓ Same date and spot in your gallery" to Color(0xFF2E7D32)
-                else -> "Renamed, but Android changed its date" to MaterialTheme.colorScheme.tertiary
+                !r.datesKept -> "Renamed, but Android changed its date" to MaterialTheme.colorScheme.tertiary
+                else -> null to Color.Unspecified
             }
             MediaRow(
                 model = Uri.parse(r.uri),
                 title = r.newName,
                 lines = listOf(
                     "was ${r.oldName}",
-                    r.folder,
+                    r.folder.replace(" › ", "/"), // entries saved by v1.0.1 used ›
+                    "${Formatter.formatShortFileSize(ctx, r.size)} · ${dateFmt.format(Date(r.galleryDate))}",
                     "Fixed ${dateTimeFmt.format(Date(r.fixedAt))}",
                 ),
                 statusLine = status,

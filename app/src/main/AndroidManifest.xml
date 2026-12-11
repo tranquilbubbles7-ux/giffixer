@@ -2,10 +2,15 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <!-- Android skips its "Allow…?" prompt (media management) only for apps that also hold this.
+         It has no dialog of its own: it comes with photo access. -->
+    <uses-permission android:name="android.permission.ACCESS_MEDIA_LOCATION" />
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Optional: lets fixes skip Android's "Allowâ€¦?" prompt (you switch it on in Android's settings). -->
+    <uses-permission android:name="android.permission.MANAGE_MEDIA" />
     <!-- Checks GitHub for new versions and installs them (Android asks you to allow it once). -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />

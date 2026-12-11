@@ -20,12 +20,12 @@ data class MediaItem(
     val dateAdded: Long,      // seconds
     val dateTaken: Long?,     // millis, may be null
 ) {
-    /** "Internal storage › Pictures › Reddit" */
+    /** "Internal storage/Pictures/Reddit" */
     val folderLabel: String
         get() {
             val root = if (volume == MediaStore.VOLUME_EXTERNAL_PRIMARY) "Internal storage" else "SD card"
             val parts = relativePath.split('/').filter { it.isNotBlank() }
-            return (listOf(root) + parts).joinToString(" › ")
+            return (listOf(root) + parts).joinToString("/")
         }
 
     /** The date galleries generally sort by. */
