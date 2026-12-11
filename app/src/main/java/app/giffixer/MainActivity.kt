@@ -75,6 +75,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -449,7 +450,6 @@ private fun FixedList(history: List<FixRecord>, onOpen: (String) -> Unit, onClea
                 model = Uri.parse(r.uri),
                 title = r.newName,
                 lines = listOf(
-                    "was ${r.oldName}",
                     r.folder.replace(" › ", "/"), // entries saved by v1.0.1 used ›
                     "${Formatter.formatShortFileSize(ctx, r.size)} · ${dateFmt.format(Date(r.galleryDate))}",
                     "Fixed ${dateTimeFmt.format(Date(r.fixedAt))}",
@@ -457,6 +457,7 @@ private fun FixedList(history: List<FixRecord>, onOpen: (String) -> Unit, onClea
                 statusLine = status,
                 statusColor = color,
                 onClick = { onOpen(r.uri) },
+                thumbnailOpens = true,
             )
         }
     }
@@ -471,25 +472,43 @@ private fun MediaRow(
     statusLine: String? = null,
     statusColor: Color = Color.Unspecified,
     trailing: (@Composable () -> Unit)? = null,
+    /** true: only the thumbnail opens the file, and tapping the text shows any cut-off text in full. */
+    thumbnailOpens: Boolean = false,
 ) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    var cutOff by remember { mutableStateOf(false) }
+    val maxLines = if (expanded) Int.MAX_VALUE else 1
+    val noteCutOff = { r: TextLayoutResult -> if (r.hasVisualOverflow) cutOff = true }
     Row(
-        Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 8.dp),
+        Modifier.fillMaxWidth()
+            .then(if (thumbnailOpens) Modifier else Modifier.clickable(onClick = onClick))
+            .padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         AsyncImage(
             model = model,
-            contentDescription = null,
+            contentDescription = if (thumbnailOpens) "Open" else null,
             contentScale = ContentScale.Crop,
-            modifier = Modifier.size(64.dp).clip(RoundedCornerShape(8.dp)),
+            modifier = Modifier.size(64.dp).clip(RoundedCornerShape(8.dp))
+                .then(if (thumbnailOpens) Modifier.clickable(onClick = onClick) else Modifier),
         )
         Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text(title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Column(
+            Modifier.weight(1f).then(
+                if (thumbnailOpens) Modifier.clip(RoundedCornerShape(4.dp))
+                    .clickable(enabled = cutOff || expanded) { expanded = !expanded }
+                else Modifier
+            )
+        ) {
+            Text(
+                title, fontWeight = FontWeight.SemiBold,
+                maxLines = maxLines, overflow = TextOverflow.Ellipsis, onTextLayout = noteCutOff,
+            )
             lines.forEach {
                 Text(
                     it, style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    maxLines = maxLines, overflow = TextOverflow.Ellipsis, onTextLayout = noteCutOff,
                 )
             }
             if (statusLine != null) {
