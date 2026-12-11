@@ -22,6 +22,9 @@ import androidx.activity.viewModels
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -44,6 +47,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -75,7 +79,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -156,7 +160,8 @@ fun GifFixerScreen(vm: MainViewModel) {
     val ctx = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     var hasAccess by remember { mutableStateOf(hasReadAccess(ctx)) }
-    var tab by rememberSaveable { mutableIntStateOf(0) }
+    val pager = rememberPagerState(pageCount = { 2 })
+    val scope = rememberCoroutineScope()
 
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -244,7 +249,7 @@ fun GifFixerScreen(vm: MainViewModel) {
         },
         snackbarHost = { SnackbarHost(snackbar) },
         bottomBar = {
-            if (hasAccess && tab == 0 && state.toFix.isNotEmpty()) {
+            if (hasAccess && pager.currentPage == 0 && state.toFix.isNotEmpty()) {
                 Surface(tonalElevation = 3.dp) {
                     Button(
                         onClick = { askToFix(state.toFix) },
@@ -281,14 +286,17 @@ fun GifFixerScreen(vm: MainViewModel) {
                     else vm.setWatch(on)
                 }
                 if (MediaAccess.canOffer && !canManageMedia) StopAskingRow(onTurnOn = ::openManageMedia)
-                TabRow(selectedTabIndex = tab) {
-                    Tab(selected = tab == 0, onClick = { tab = 0 },
-                        text = { Text("To fix (${state.toFix.size})") })
-                    Tab(selected = tab == 1, onClick = { tab = 1 },
+                TabRow(selectedTabIndex = pager.currentPage) {
+                    Tab(selected = pager.currentPage == 0, onClick = { scope.launch { pager.animateScrollToPage(0) } },
+                        text = { Text("Found (${state.toFix.size})") })
+                    Tab(selected = pager.currentPage == 1, onClick = { scope.launch { pager.animateScrollToPage(1) } },
                         text = { Text("Fixed (${state.history.count { it.ok }})") })
                 }
-                if (tab == 0) ToFixList(state, onOpen = { openMedia(ctx, it) }, onFix = { askToFix(listOf(it)) })
-                else FixedList(state.history, onOpen = { openMedia(ctx, Uri.parse(it)) }, onClear = vm::clearHistory)
+                // Swipe left/right between the tabs.
+                HorizontalPager(pager, Modifier.weight(1f).fillMaxWidth(), verticalAlignment = Alignment.Top) { page ->
+                    if (page == 0) ToFixList(state, onOpen = { openMedia(ctx, it) }, onFix = { askToFix(listOf(it)) })
+                    else FixedList(state.history, onOpen = { openMedia(ctx, Uri.parse(it)) }, onClear = vm::clearHistory)
+                }
             }
         }
     }
@@ -369,6 +377,7 @@ private fun ScanHeader(state: UiState, onScan: () -> Unit) {
                 LinearProgressIndicator(
                     progress = { state.checked.toFloat() / state.total },
                     modifier = Modifier.fillMaxWidth(),
+                    drawStopIndicator = {}, // no dot at the end of the bar
                 )
             } else {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -472,13 +481,11 @@ private fun MediaRow(
     statusLine: String? = null,
     statusColor: Color = Color.Unspecified,
     trailing: (@Composable () -> Unit)? = null,
-    /** true: only the thumbnail opens the file, and tapping the text shows any cut-off text in full. */
+    /** true: only the thumbnail opens the file, and tapping the text shrinks a cut-off name to fit. */
     thumbnailOpens: Boolean = false,
 ) {
-    var expanded by rememberSaveable { mutableStateOf(false) }
+    var fitted by rememberSaveable { mutableStateOf(false) }
     var cutOff by remember { mutableStateOf(false) }
-    val maxLines = if (expanded) Int.MAX_VALUE else 1
-    val noteCutOff = { r: TextLayoutResult -> if (r.hasVisualOverflow) cutOff = true }
     Row(
         Modifier.fillMaxWidth()
             .then(if (thumbnailOpens) Modifier else Modifier.clickable(onClick = onClick))
@@ -496,19 +503,16 @@ private fun MediaRow(
         Column(
             Modifier.weight(1f).then(
                 if (thumbnailOpens) Modifier.clip(RoundedCornerShape(4.dp))
-                    .clickable(enabled = cutOff || expanded) { expanded = !expanded }
+                    .clickable(enabled = cutOff) { fitted = !fitted }
                 else Modifier
             )
         ) {
-            Text(
-                title, fontWeight = FontWeight.SemiBold,
-                maxLines = maxLines, overflow = TextOverflow.Ellipsis, onTextLayout = noteCutOff,
-            )
+            FitTitle(title, fitted = fitted && thumbnailOpens, onCutOff = { cutOff = it })
             lines.forEach {
                 Text(
                     it, style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = maxLines, overflow = TextOverflow.Ellipsis, onTextLayout = noteCutOff,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             }
             if (statusLine != null) {
@@ -518,6 +522,28 @@ private fun MediaRow(
         trailing?.invoke()
     }
     HorizontalDivider(Modifier.padding(start = 92.dp))
+}
+
+/**
+ * One-line file name. When [fitted], a name too long for the line is drawn smaller so all of it fits;
+ * the line height stays the same, so the row doesn't change size.
+ */
+@Composable
+private fun FitTitle(text: String, fitted: Boolean, onCutOff: (Boolean) -> Unit) {
+    val base = LocalTextStyle.current.copy(fontWeight = FontWeight.SemiBold)
+    val measurer = rememberTextMeasurer()
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val maxWidth = constraints.maxWidth
+        val fullWidth = remember(text, base) {
+            measurer.measure(text, base, maxLines = 1, softWrap = false).size.width
+        }
+        val cutOff = fullWidth > maxWidth
+        LaunchedEffect(cutOff) { onCutOff(cutOff) }
+        val style = if (fitted && cutOff) {
+            base.copy(fontSize = base.fontSize * (maxWidth.toFloat() / fullWidth * 0.97f), lineHeight = base.lineHeight)
+        } else base
+        Text(text, style = style, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+    }
 }
 
 @Composable
@@ -588,7 +614,11 @@ private fun UpdateBanner(u: UpdateChecker.Update, onDismiss: () -> Unit) {
             }
             progress?.let { p ->
                 Spacer(Modifier.height(6.dp))
-                LinearProgressIndicator(progress = { p }, modifier = Modifier.fillMaxWidth().padding(end = 8.dp))
+                LinearProgressIndicator(
+                    progress = { p },
+                    modifier = Modifier.fillMaxWidth().padding(end = 8.dp),
+                    drawStopIndicator = {}, // no dot at the end of the bar
+                )
             }
         }
     }
