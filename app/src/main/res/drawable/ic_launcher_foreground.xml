@@ -1,0 +1,16 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- photo frame -->
+    <path android:strokeColor="#FFFFFF" android:strokeWidth="4" android:fillColor="#00000000"
+        android:pathData="M34,38h36a4,4 0 0 1 4,4v28a4,4 0 0 1 -4,4h-36a4,4 0 0 1 -4,-4v-28a4,4 0 0 1 4,-4z" />
+    <!-- mountains -->
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M36,68l9,-11l6,7l5,-6l12,10z" />
+    <!-- check badge -->
+    <path android:fillColor="#22C55E"
+        android:pathData="M72,30m-10,0a10,10 0 1,0 20,0a10,10 0 1,0 -20,0" />
+    <path android:strokeColor="#FFFFFF" android:strokeWidth="3" android:fillColor="#00000000"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M67,30l4,4l6,-7" />
+</vector>

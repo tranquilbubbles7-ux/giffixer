@@ -1,0 +1,131 @@
+package app.giffixer
+
+import android.app.Application
+import android.content.IntentSender
+import android.provider.MediaStore
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+data class UiState(
+    val scanning: Boolean = false,
+    val checked: Int = 0,
+    val total: Int = 0,
+    val scannedOnce: Boolean = false,
+    val toFix: List<MediaItem> = emptyList(),
+    val history: List<FixRecord> = emptyList(),
+    val fixing: Boolean = false,
+    val pendingRequest: IntentSender? = null,
+    val message: String? = null,
+    val watchEnabled: Boolean = false,
+    val update: UpdateChecker.Update? = null,
+)
+
+class MainViewModel(app: Application) : AndroidViewModel(app) {
+    private val ctx get() = getApplication<Application>()
+    private val _state = MutableStateFlow(
+        UiState(history = History.load(app), watchEnabled = Watcher.isEnabled(app))
+    )
+    val state = _state.asStateFlow()
+
+    private var autoFix = false
+    private var awaitingApproval: List<MediaItem> = emptyList()
+
+    /** Opened from the notification: scan, then go straight to the fix prompt. */
+    fun requestAutoFix() {
+        autoFix = true
+        Notifier.cancel(ctx)
+        if (_state.value.scannedOnce) scan()
+    }
+
+    fun scan() {
+        if (_state.value.scanning) return
+        viewModelScope.launch {
+            _state.update { it.copy(scanning = true, checked = 0, total = 0) }
+            val found = withContext(Dispatchers.IO) {
+                runCatching {
+                    GifScanner.scanAll(ctx) { c, t -> _state.update { it.copy(checked = c, total = t) } }
+                }.getOrElse { emptyList() }
+            }
+            _state.update { it.copy(scanning = false, scannedOnce = true, toFix = found) }
+            if (autoFix) {
+                autoFix = false
+                requestFix(found)
+            }
+        }
+    }
+
+    /** Asks Android for permission to rename these files (one system dialog for all). */
+    fun requestFix(items: List<MediaItem>) {
+        if (items.isEmpty() || _state.value.fixing) return
+        awaitingApproval = items
+        val req = MediaStore.createWriteRequest(ctx.contentResolver, items.map { it.uri })
+        _state.update { it.copy(pendingRequest = req.intentSender) }
+    }
+
+    fun requestLaunched() = _state.update { it.copy(pendingRequest = null) }
+
+    fun onWriteResult(approved: Boolean) {
+        val items = awaitingApproval
+        awaitingApproval = emptyList()
+        if (!approved || items.isEmpty()) {
+            _state.update { it.copy(message = "Nothing was changed.") }
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(fixing = true) }
+            val records = withContext(Dispatchers.IO) {
+                items.map { Fixer.fix(ctx, it) }.also { History.add(ctx, it) }
+            }
+            val fixed = records.filter { it.ok }.map { it.uri }.toSet()
+            val failed = records.count { !it.ok }
+            val msg = buildString {
+                append("Fixed ${fixed.size} GIF${if (fixed.size == 1) "" else "s"}")
+                if (failed > 0) append(", $failed couldn't be fixed")
+                append(".")
+            }
+            _state.update { s ->
+                s.copy(
+                    fixing = false,
+                    toFix = s.toFix.filterNot { it.uri.toString() in fixed },
+                    history = History.load(ctx),
+                    message = msg,
+                )
+            }
+        }
+    }
+
+    fun setWatch(on: Boolean) {
+        Watcher.setEnabled(ctx, on)
+        _state.update { it.copy(watchEnabled = on) }
+    }
+
+    fun clearHistory() {
+        History.clear(ctx)
+        _state.update { it.copy(history = emptyList()) }
+    }
+
+    private var checkingUpdate = false
+
+    /** Runs in viewModelScope so a redraw of the screen can't cancel it halfway. */
+    fun checkForUpdate() {
+        if (checkingUpdate || _state.value.update != null) return
+        checkingUpdate = true
+        viewModelScope.launch {
+            try {
+                UpdateChecker.checkThrottled()?.let { u -> _state.update { it.copy(update = u) } }
+            } finally {
+                checkingUpdate = false
+            }
+        }
+    }
+
+    fun dismissUpdate() = _state.update { it.copy(update = null) }
+
+    fun messageShown() = _state.update { it.copy(message = null) }
+}

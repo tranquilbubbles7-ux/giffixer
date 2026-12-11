@@ -1,0 +1,491 @@
+package app.giffixer
+
+import android.Manifest
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.text.format.Formatter
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
+import java.text.DateFormat
+import java.util.Date
+import kotlinx.coroutines.launch
+
+class MainActivity : ComponentActivity() {
+    private val vm: MainViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        if (savedInstanceState == null && intent.getBooleanExtra(EXTRA_AUTO_FIX, false)) {
+            vm.requestAutoFix()
+        }
+        setContent { GifFixerTheme { GifFixerScreen(vm) } }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_AUTO_FIX, false)) vm.requestAutoFix()
+    }
+
+    companion object {
+        const val EXTRA_AUTO_FIX = "auto_fix"
+    }
+}
+
+private fun readPermission() =
+    if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES
+    else Manifest.permission.READ_EXTERNAL_STORAGE
+
+private fun hasReadAccess(ctx: Context) =
+    ContextCompat.checkSelfPermission(ctx, readPermission()) == PackageManager.PERMISSION_GRANTED
+
+private fun openMedia(ctx: Context, uri: Uri) {
+    val i = Intent(Intent.ACTION_VIEW)
+        .setDataAndType(uri, "image/*")
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    try {
+        ctx.startActivity(i)
+    } catch (e: ActivityNotFoundException) {
+        Toast.makeText(ctx, "No app found to open this file", Toast.LENGTH_SHORT).show()
+    }
+}
+
+private val dateFmt: DateFormat = DateFormat.getDateInstance(DateFormat.MEDIUM)
+private val dateTimeFmt: DateFormat = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
+
+@Composable
+fun GifFixerTheme(content: @Composable () -> Unit) {
+    val dark = isSystemInDarkTheme()
+    val ctx = LocalContext.current
+    val scheme = when {
+        Build.VERSION.SDK_INT >= 31 && dark -> dynamicDarkColorScheme(ctx)
+        Build.VERSION.SDK_INT >= 31 -> dynamicLightColorScheme(ctx)
+        dark -> darkColorScheme()
+        else -> lightColorScheme()
+    }
+    MaterialTheme(colorScheme = scheme, content = content)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun GifFixerScreen(vm: MainViewModel) {
+    val state by vm.state.collectAsStateWithLifecycle()
+    val ctx = LocalContext.current
+    val snackbar = remember { SnackbarHostState() }
+    var hasAccess by remember { mutableStateOf(hasReadAccess(ctx)) }
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+
+    val permLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { hasAccess = hasReadAccess(ctx) }
+    val notifLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        vm.setWatch(true)
+        if (!granted) Toast.makeText(ctx, "Notifications are off, so you won't be alerted.", Toast.LENGTH_LONG).show()
+    }
+    val writeLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { vm.onWriteResult(it.resultCode == Activity.RESULT_OK) }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        hasAccess = hasReadAccess(ctx)
+        vm.checkForUpdate() // each time the app comes to the foreground, at most once a minute
+    }
+    LaunchedEffect(hasAccess) { if (hasAccess && !state.scannedOnce) vm.scan() }
+    LaunchedEffect(state.pendingRequest) {
+        state.pendingRequest?.let {
+            vm.requestLaunched()
+            writeLauncher.launch(IntentSenderRequest.Builder(it).build())
+        }
+    }
+    LaunchedEffect(state.message) {
+        state.message?.let {
+            snackbar.showSnackbar(it)
+            vm.messageShown()
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(title = {
+                Row(verticalAlignment = Alignment.Bottom) {
+                    Text("GIF Fixer")
+                    Text(
+                        " v${BuildConfig.VERSION_NAME}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 4.dp, bottom = 3.dp),
+                    )
+                }
+            })
+        },
+        snackbarHost = { SnackbarHost(snackbar) },
+        bottomBar = {
+            if (hasAccess && tab == 0 && state.toFix.isNotEmpty()) {
+                Surface(tonalElevation = 3.dp) {
+                    Button(
+                        onClick = { vm.requestFix(state.toFix) },
+                        enabled = !state.fixing && !state.scanning,
+                        modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(16.dp),
+                    ) {
+                        val n = state.toFix.size
+                        Text(if (state.fixing) "Fixing…" else "Fix all $n GIF${if (n == 1) "" else "s"}")
+                    }
+                }
+            }
+        },
+    ) { padding ->
+        Column(Modifier.padding(padding).fillMaxSize()) {
+            state.update?.let { u ->
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                    UpdateBanner(u, onDismiss = vm::dismissUpdate)
+                }
+            }
+            if (!hasAccess) {
+                AccessCard(
+                    onAllow = { permLauncher.launch(arrayOf(readPermission())) },
+                    onSettings = {
+                        ctx.startActivity(
+                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.fromParts("package", ctx.packageName, null))
+                        )
+                    },
+                )
+            } else {
+                ScanHeader(state, onScan = vm::scan)
+                WatchRow(state.watchEnabled) { on ->
+                    if (on && Build.VERSION.SDK_INT >= 33) notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    else vm.setWatch(on)
+                }
+                TabRow(selectedTabIndex = tab) {
+                    Tab(selected = tab == 0, onClick = { tab = 0 },
+                        text = { Text("To fix (${state.toFix.size})") })
+                    Tab(selected = tab == 1, onClick = { tab = 1 },
+                        text = { Text("Fixed (${state.history.count { it.ok }})") })
+                }
+                if (tab == 0) ToFixList(state, onOpen = { openMedia(ctx, it) }, onFix = { vm.requestFix(listOf(it)) })
+                else FixedList(state.history, onOpen = { openMedia(ctx, Uri.parse(it)) }, onClear = vm::clearHistory)
+            }
+        }
+    }
+}
+
+@Composable
+private fun AccessCard(onAllow: () -> Unit, onSettings: () -> Unit) {
+    Card(Modifier.padding(16.dp).fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("Photo access needed", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "GIF Fixer needs to look at your photos to find GIFs that were saved as JPGs. " +
+                    "Choose \"Allow all\" when asked. Nothing leaves your phone."
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onAllow) { Text("Allow access") }
+                OutlinedButton(onClick = onSettings) { Text("Open settings") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ScanHeader(state: UiState, onScan: () -> Unit) {
+    Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                when {
+                    state.scanning && state.total > 0 -> "Checking ${state.checked} of ${state.total} JPGs…"
+                    state.scanning -> "Looking for JPGs…"
+                    state.scannedOnce -> "Checked ${state.total} JPG${if (state.total == 1) "" else "s"} on your phone."
+                    else -> "Not scanned yet."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.weight(1f),
+            )
+            OutlinedButton(onClick = onScan, enabled = !state.scanning && !state.fixing) { Text("Scan again") }
+        }
+        if (state.scanning) {
+            Spacer(Modifier.height(8.dp))
+            if (state.total > 0) {
+                LinearProgressIndicator(
+                    progress = { state.checked.toFloat() / state.total },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
+        }
+    }
+}
+
+@Composable
+private fun WatchRow(enabled: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clickable { onChange(!enabled) }.padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("Alert me about new ones", style = MaterialTheme.typography.bodyLarge)
+            Text(
+                "Get a notification when a GIF is saved as a JPG. Tap it to fix.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(checked = enabled, onCheckedChange = onChange)
+    }
+}
+
+@Composable
+private fun ToFixList(state: UiState, onOpen: (Uri) -> Unit, onFix: (MediaItem) -> Unit) {
+    val ctx = LocalContext.current
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp)) {
+        if (state.toFix.isEmpty()) {
+            item {
+                EmptyNote(
+                    when {
+                        state.scanning -> "Scanning…"
+                        state.scannedOnce -> "No GIFs saved as JPG. You're all set!"
+                        else -> ""
+                    }
+                )
+            }
+        }
+        items(state.toFix, key = { it.uri.toString() }) { item ->
+            MediaRow(
+                model = item.uri,
+                title = item.name,
+                lines = listOf(
+                    item.folderLabel,
+                    "${Formatter.formatShortFileSize(ctx, item.size)} · ${dateFmt.format(Date(item.galleryDateMillis))}",
+                ),
+                onClick = { onOpen(item.uri) },
+                trailing = {
+                    TextButton(onClick = { onFix(item) }, enabled = !state.fixing) { Text("Fix") }
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun FixedList(history: List<FixRecord>, onOpen: (String) -> Unit, onClear: () -> Unit) {
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp)) {
+        if (history.isEmpty()) {
+            item { EmptyNote("Files you fix will be listed here.") }
+        } else {
+            item {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = onClear) { Text("Clear list") }
+                }
+            }
+        }
+        items(history, key = { it.uri + it.fixedAt }) { r ->
+            val (status, color) = when {
+                !r.ok -> "Couldn't fix: ${r.error}" to MaterialTheme.colorScheme.error
+                r.datesKept -> "✓ Same date and spot in your gallery" to Color(0xFF2E7D32)
+                else -> "Renamed, but Android changed its date" to MaterialTheme.colorScheme.tertiary
+            }
+            MediaRow(
+                model = Uri.parse(r.uri),
+                title = r.newName,
+                lines = listOf(
+                    "was ${r.oldName}",
+                    r.folder,
+                    "Fixed ${dateTimeFmt.format(Date(r.fixedAt))}",
+                ),
+                statusLine = status,
+                statusColor = color,
+                onClick = { onOpen(r.uri) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun MediaRow(
+    model: Any,
+    title: String,
+    lines: List<String>,
+    onClick: () -> Unit,
+    statusLine: String? = null,
+    statusColor: Color = Color.Unspecified,
+    trailing: (@Composable () -> Unit)? = null,
+) {
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        AsyncImage(
+            model = model,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.size(64.dp).clip(RoundedCornerShape(8.dp)),
+        )
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            lines.forEach {
+                Text(
+                    it, style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (statusLine != null) {
+                Text(statusLine, style = MaterialTheme.typography.bodySmall, color = statusColor)
+            }
+        }
+        trailing?.invoke()
+    }
+    HorizontalDivider(Modifier.padding(start = 92.dp))
+}
+
+@Composable
+private fun EmptyNote(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.bodyLarge,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.fillMaxWidth().padding(32.dp),
+    )
+}
+
+/** "Update available" card: one tap downloads the new APK from GitHub and starts Android's installer. */
+@Composable
+private fun UpdateBanner(u: UpdateChecker.Update, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var progress by remember { mutableStateOf<Float?>(null) }
+    var status by remember { mutableStateOf("You have v${BuildConfig.VERSION_NAME}") }
+
+    fun start() {
+        progress = 0f
+        status = "Downloading…"
+        scope.launch {
+            try {
+                UpdateInstaller.downloadAndInstall(context, u.downloadUrl) { p -> progress = p }
+                status = "Installing…"
+            } catch (e: Exception) {
+                status = "Update failed: ${e.message}"
+            }
+            progress = null
+        }
+    }
+
+    // Android needs a one-time "Install unknown apps" permission for GIF Fixer; continue right after.
+    val allowInstalls = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        if (UpdateInstaller.canInstall(context)) start() else status = "Allow installs to update"
+    }
+
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)) {
+        Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "Update available: v${u.version}",
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.clickable(onClickLabel = "Open release page") {
+                            try {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u.pageUrl)))
+                            } catch (_: ActivityNotFoundException) {
+                                status = "No browser found"
+                            }
+                        }.padding(vertical = 4.dp),
+                    )
+                    Text(status, style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (progress == null) {
+                    TextButton(onClick = onDismiss) { Text("Later") }
+                    Button(onClick = {
+                        if (UpdateInstaller.canInstall(context)) start()
+                        else allowInstalls.launch(
+                            Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
+                        )
+                    }) { Text("Update") }
+                }
+            }
+            progress?.let { p ->
+                Spacer(Modifier.height(6.dp))
+                LinearProgressIndicator(progress = { p }, modifier = Modifier.fillMaxWidth().padding(end = 8.dp))
+            }
+        }
+    }
+}
