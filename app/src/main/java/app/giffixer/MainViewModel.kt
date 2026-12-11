@@ -24,6 +24,8 @@ data class UiState(
     val message: String? = null,
     val watchEnabled: Boolean = false,
     val update: UpdateChecker.Update? = null,
+    /** Bumped when opened from the alert, so the screen shows the Found tab. */
+    val showFound: Int = 0,
 )
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -33,13 +35,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     )
     val state = _state.asStateFlow()
 
-    private var autoFix = false
     private var awaitingApproval: List<MediaItem> = emptyList()
 
-    /** Opened from the notification: scan, then go straight to the fix prompt. */
-    fun requestAutoFix() {
-        autoFix = true
+    /** Opened from the alert: refresh the list and show the Found tab. Nothing is fixed until you tap Fix. */
+    fun openedFromAlert() {
         Notifier.cancel(ctx)
+        _state.update { it.copy(showFound = it.showFound + 1) }
         if (_state.value.scannedOnce) scan()
     }
 
@@ -53,10 +54,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }.getOrElse { emptyList() }
             }
             _state.update { it.copy(scanning = false, scannedOnce = true, toFix = found) }
-            if (autoFix) {
-                autoFix = false
-                requestFix(found)
-            }
         }
     }
 

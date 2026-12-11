@@ -98,19 +98,19 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        if (savedInstanceState == null && intent.getBooleanExtra(EXTRA_AUTO_FIX, false)) {
-            vm.requestAutoFix()
+        if (savedInstanceState == null && intent.getBooleanExtra(EXTRA_FROM_ALERT, false)) {
+            vm.openedFromAlert()
         }
         setContent { GifFixerTheme { GifFixerScreen(vm) } }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.getBooleanExtra(EXTRA_AUTO_FIX, false)) vm.requestAutoFix()
+        if (intent.getBooleanExtra(EXTRA_FROM_ALERT, false)) vm.openedFromAlert()
     }
 
     companion object {
-        const val EXTRA_AUTO_FIX = "auto_fix"
+        const val EXTRA_FROM_ALERT = "from_alert"
     }
 }
 
@@ -162,6 +162,7 @@ fun GifFixerScreen(vm: MainViewModel) {
     var hasAccess by remember { mutableStateOf(hasReadAccess(ctx)) }
     val pager = rememberPagerState(pageCount = { 2 })
     val scope = rememberCoroutineScope()
+    LaunchedEffect(state.showFound) { if (state.showFound > 0) pager.scrollToPage(0) }
 
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -395,7 +396,7 @@ private fun WatchRow(enabled: Boolean, onChange: (Boolean) -> Unit) {
         Column(Modifier.weight(1f)) {
             Text("Alert me about new ones", style = MaterialTheme.typography.bodyLarge)
             Text(
-                "Get a notification when a GIF is saved as a JPG. Tap it to fix.",
+                "Get a notification when a GIF is saved as a JPG.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
