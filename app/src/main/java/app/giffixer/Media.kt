@@ -69,6 +69,60 @@ object GifScanner {
         return query(resolver, collection, sel, args, "${MediaColumns.DATE_ADDED} DESC")
     }
 
+    /**
+     * Of these item uris, returns the ones no longer in the gallery:
+     * uri -> true if it sits in the trash, false if it is deleted for good.
+     */
+    fun findGone(resolver: ContentResolver, uris: List<String>): Map<String, Boolean> {
+        val out = mutableMapOf<String, Boolean>()
+        uris.distinct().mapNotNull { s -> Uri.parse(s).let { u -> u.lastPathSegment?.toLongOrNull()?.let { Triple(s, u, it) } } }
+            .groupBy { (_, u, _) -> u.buildUpon().path(u.path!!.substringBeforeLast('/')).build() }
+            .forEach { (collection, list) ->
+                list.chunked(500).forEach { chunk ->
+                    val found = mutableMapOf<Long, Boolean>() // id -> trashed
+                    val args = android.os.Bundle().apply {
+                        putString(ContentResolver.QUERY_ARG_SQL_SELECTION,
+                            "${MediaColumns._ID} IN (${chunk.joinToString(",") { it.third.toString() }})")
+                        putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_INCLUDE)
+                    }
+                    resolver.query(collection, arrayOf(MediaColumns._ID, MediaColumns.IS_TRASHED), args, null)?.use { c ->
+                        while (c.moveToNext()) found[c.getLong(0)] = c.getInt(1) == 1
+                    }
+                    chunk.forEach { (s, _, id) ->
+                        when (val trashed = found[id]) {
+                            null -> out[s] = false
+                            true -> out[s] = true
+                            false -> Unit
+                        }
+                    }
+                }
+            }
+        return out
+    }
+
+    /**
+     * JPGs added after the item [afterId] (ids only go up), plus any added in the last few minutes,
+     * which catches a download that started earlier but finished later.
+     */
+    fun queryNewJpegs(resolver: ContentResolver, afterId: Long, addedAfterSec: Long): List<MediaItem> {
+        val sel = "(${MediaColumns.MIME_TYPE} = ? OR ${MediaColumns.DISPLAY_NAME} LIKE ? " +
+            "OR ${MediaColumns.DISPLAY_NAME} LIKE ?) AND (${MediaColumns._ID} > ? OR ${MediaColumns.DATE_ADDED} > ?)"
+        val args = arrayOf("image/jpeg", "%.jpg", "%.jpeg", afterId.toString(), addedAfterSec.toString())
+        return query(resolver, collection, sel, args, null)
+    }
+
+    /** Id of the newest picture in the gallery, or 0. */
+    fun newestId(resolver: ContentResolver): Long {
+        val args = android.os.Bundle().apply {
+            putStringArray(ContentResolver.QUERY_ARG_SORT_COLUMNS, arrayOf(MediaColumns._ID))
+            putInt(ContentResolver.QUERY_ARG_SORT_DIRECTION, ContentResolver.QUERY_SORT_DIRECTION_DESCENDING)
+            putInt(ContentResolver.QUERY_ARG_LIMIT, 1)
+        }
+        return resolver.query(collection, arrayOf(MediaColumns._ID), args, null)?.use { c ->
+            if (c.moveToFirst()) c.getLong(0) else 0L
+        } ?: 0L
+    }
+
     fun queryOne(resolver: ContentResolver, uri: Uri): MediaItem? =
         query(resolver, uri, null, null, null).firstOrNull()
 

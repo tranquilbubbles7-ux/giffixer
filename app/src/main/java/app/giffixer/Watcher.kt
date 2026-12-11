@@ -37,9 +37,10 @@ object Watcher {
     fun isEnabled(ctx: Context) = prefs(ctx).getBoolean("enabled", false)
 
     fun setEnabled(ctx: Context, on: Boolean) {
+        val newest = if (on) runCatching { GifScanner.newestId(ctx.contentResolver) }.getOrDefault(0L) else 0L
         prefs(ctx).edit()
             .putBoolean("enabled", on)
-            .putLong("since", System.currentTimeMillis() / 1000)
+            .putLong("lastId", newest)
             .apply()
         jobs(ctx).cancel(JOB_A)
         jobs(ctx).cancel(JOB_B)
@@ -74,8 +75,8 @@ object Watcher {
 
     internal fun other(id: Int) = if (id == JOB_A) JOB_B else JOB_A
 
-    private fun since(ctx: Context) = prefs(ctx).getLong("since", System.currentTimeMillis() / 1000)
-    private fun setSince(ctx: Context, v: Long) = prefs(ctx).edit().putLong("since", v).apply()
+    /** When the last check ran (ms), or 0. Shown under the switch so you can see alerts are alive. */
+    fun lastCheck(ctx: Context) = prefs(ctx).getLong("lastCheck", 0L)
     private fun notified(ctx: Context): Set<String> = prefs(ctx).getStringSet("notified", emptySet())!!
     private fun setNotified(ctx: Context, v: Set<String>) = prefs(ctx).edit().putStringSet("notified", v).apply()
     /** Recent files already looked at, so a later check doesn't read them again. */
@@ -88,10 +89,17 @@ object Watcher {
      */
     internal fun check(ctx: Context) {
         val resolver = ctx.contentResolver
-        // Look back a few minutes: a download can finish after a later one started.
-        val since = since(ctx)
-        val items = GifScanner.queryJpegs(resolver, since - 600)
-        if (items.isNotEmpty()) setSince(ctx, maxOf(since, items.maxOf { it.dateAdded }))
+        // New files are found by id, which only goes up; dates can't be trusted (an app can save
+        // a file with a date in the future). The last 10 minutes are looked at again too,
+        // for a download that started earlier but finished later.
+        val p = prefs(ctx)
+        if (!p.contains("lastId")) { // turned on in an older version: start from the newest picture
+            p.edit().putLong("lastId", GifScanner.newestId(resolver)).apply()
+        }
+        val lastId = p.getLong("lastId", 0L)
+        val now = System.currentTimeMillis()
+        val items = GifScanner.queryNewJpegs(resolver, lastId, now / 1000 - 600)
+        p.edit().putLong("lastId", maxOf(lastId, items.maxOfOrNull { it.id } ?: 0L)).putLong("lastCheck", now).apply()
         val seen = checked(ctx) // entries are "uri|1" for a GIF, "uri|0" for a real JPG
         val known = seen.associate { it.substringBeforeLast('|') to it.endsWith("|1") }
         val results = items.associate { item ->

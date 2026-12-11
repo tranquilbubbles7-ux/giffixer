@@ -26,6 +26,9 @@ data class UiState(
     val update: UpdateChecker.Update? = null,
     /** Bumped when opened from the alert, so the screen shows the Found tab. */
     val showFound: Int = 0,
+    /** Fixed files that are no longer in the gallery: uri -> true if in the trash, false if deleted. */
+    val gone: Map<String, Boolean> = emptyMap(),
+    val lastCheck: Long = 0L,
 )
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -42,6 +45,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         Notifier.cancel(ctx)
         _state.update { it.copy(showFound = it.showFound + 1) }
         if (_state.value.scannedOnce) scan()
+    }
+
+    /** Looks up which fixed files were deleted since, so the Fixed tab can say so. */
+    fun refreshLastCheck() = _state.update { it.copy(lastCheck = Watcher.lastCheck(ctx)) }
+
+    fun refreshGone() {
+        val uris = _state.value.history.map { it.uri }
+        viewModelScope.launch {
+            val gone = withContext(Dispatchers.IO) {
+                runCatching { GifScanner.findGone(ctx.contentResolver, uris) }.getOrElse { emptyMap() }
+            }
+            _state.update { it.copy(gone = gone) }
+        }
     }
 
     fun scan() {

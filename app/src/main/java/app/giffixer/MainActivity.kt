@@ -84,6 +84,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material3.Icon
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -134,6 +139,8 @@ private fun openMedia(ctx: Context, uri: Uri) {
         ctx.startActivity(i)
     } catch (e: ActivityNotFoundException) {
         Toast.makeText(ctx, "No app found to open this file", Toast.LENGTH_SHORT).show()
+    } catch (e: Exception) { // e.g. the file was deleted
+        Toast.makeText(ctx, "Couldn't open this file", Toast.LENGTH_SHORT).show()
     }
 }
 
@@ -214,7 +221,10 @@ fun GifFixerScreen(vm: MainViewModel) {
         hasAccess = hasReadAccess(ctx)
         canManageMedia = MediaAccess.canManage(ctx)
         vm.checkForUpdate() // each time the app comes to the foreground, at most once a minute
+        vm.refreshGone() // files may have been deleted in the gallery meanwhile
+        vm.refreshLastCheck()
     }
+    LaunchedEffect(state.history) { vm.refreshGone() }
     val locationLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
     LaunchedEffect(hasAccess) {
         // Apps updated from 1.0.1 have photo access but not this yet; it is granted without a dialog.
@@ -282,7 +292,7 @@ fun GifFixerScreen(vm: MainViewModel) {
                 )
             } else {
                 ScanHeader(state, onScan = vm::scan)
-                WatchRow(state.watchEnabled) { on ->
+                WatchRow(state.watchEnabled, state.lastCheck) { on ->
                     if (on && Build.VERSION.SDK_INT >= 33) notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                     else vm.setWatch(on)
                 }
@@ -296,7 +306,7 @@ fun GifFixerScreen(vm: MainViewModel) {
                 // Swipe left/right between the tabs.
                 HorizontalPager(pager, Modifier.weight(1f).fillMaxWidth(), verticalAlignment = Alignment.Top) { page ->
                     if (page == 0) ToFixList(state, onOpen = { openMedia(ctx, it) }, onFix = { askToFix(listOf(it)) })
-                    else FixedList(state.history, onOpen = { openMedia(ctx, Uri.parse(it)) }, onClear = vm::clearHistory)
+                    else FixedList(state.history, state.gone, onOpen = { openMedia(ctx, Uri.parse(it)) }, onClear = vm::clearHistory)
                 }
             }
         }
@@ -387,8 +397,12 @@ private fun ScanHeader(state: UiState, onScan: () -> Unit) {
     }
 }
 
+private fun lastCheckFmt(ms: Long): String =
+    if (android.text.format.DateUtils.isToday(ms)) DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(ms))
+    else dateTimeFmt.format(Date(ms))
+
 @Composable
-private fun WatchRow(enabled: Boolean, onChange: (Boolean) -> Unit) {
+private fun WatchRow(enabled: Boolean, lastCheck: Long, onChange: (Boolean) -> Unit) {
     Row(
         Modifier.fillMaxWidth().clickable { onChange(!enabled) }.padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -400,6 +414,13 @@ private fun WatchRow(enabled: Boolean, onChange: (Boolean) -> Unit) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (enabled && lastCheck > 0) {
+                Text(
+                    "Last checked ${lastCheckFmt(lastCheck)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                )
+            }
         }
         Switch(checked = enabled, onCheckedChange = onChange)
     }
@@ -438,7 +459,7 @@ private fun ToFixList(state: UiState, onOpen: (Uri) -> Unit, onFix: (MediaItem) 
 }
 
 @Composable
-private fun FixedList(history: List<FixRecord>, onOpen: (String) -> Unit, onClear: () -> Unit) {
+private fun FixedList(history: List<FixRecord>, gone: Map<String, Boolean>, onOpen: (String) -> Unit, onClear: () -> Unit) {
     val ctx = LocalContext.current
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp)) {
         if (history.isEmpty()) {
@@ -451,7 +472,10 @@ private fun FixedList(history: List<FixRecord>, onOpen: (String) -> Unit, onClea
             }
         }
         items(history, key = { it.uri + it.fixedAt }) { r ->
+            val trashed = gone[r.uri]
             val (status, color) = when {
+                trashed == true -> "In the trash" to MaterialTheme.colorScheme.error
+                trashed == false -> "Deleted" to MaterialTheme.colorScheme.error
                 !r.ok -> "Couldn't fix: ${r.error}" to MaterialTheme.colorScheme.error
                 !r.datesKept -> "Renamed, but Android changed its date" to MaterialTheme.colorScheme.tertiary
                 else -> null to Color.Unspecified
@@ -468,6 +492,7 @@ private fun FixedList(history: List<FixRecord>, onOpen: (String) -> Unit, onClea
                 statusColor = color,
                 onClick = { onOpen(r.uri) },
                 thumbnailOpens = true,
+                missing = trashed != null,
             )
         }
     }
@@ -484,6 +509,8 @@ private fun MediaRow(
     trailing: (@Composable () -> Unit)? = null,
     /** true: only the thumbnail opens the file, and tapping the text shrinks a cut-off name to fit. */
     thumbnailOpens: Boolean = false,
+    /** The file is gone: show a trash can instead of the picture, and don't open it. */
+    missing: Boolean = false,
 ) {
     var fitted by rememberSaveable { mutableStateOf(false) }
     var cutOff by remember { mutableStateOf(false) }
@@ -493,7 +520,19 @@ private fun MediaRow(
             .padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        AsyncImage(
+        if (missing) {
+            Box(
+                Modifier.size(64.dp).clip(RoundedCornerShape(8.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.Outlined.Delete, contentDescription = "Deleted",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                    modifier = Modifier.size(28.dp),
+                )
+            }
+        } else AsyncImage(
             model = model,
             contentDescription = if (thumbnailOpens) "Open" else null,
             contentScale = ContentScale.Crop,
