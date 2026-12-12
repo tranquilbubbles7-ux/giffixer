@@ -383,7 +383,7 @@ fun GifFixerScreen(vm: MainViewModel) {
                 // Swipe left/right between the tabs.
                 HorizontalPager(pager, Modifier.weight(1f).fillMaxWidth(), verticalAlignment = Alignment.Top) { page ->
                     if (page == 0) ToFixList(state, vm, onOpen = { openMedia(ctx, it) }, onFix = { askToFix(listOf(it)) }, onTrash = vm::requestTrash)
-                    else FixedList(state.fixedTab, state.gone, onOpen = { openMedia(ctx, Uri.parse(it)) }, onClear = vm::clearFixedTab)
+                    else FixedList(state.fixedTab, state.gone, onOpen = { openMedia(ctx, Uri.parse(it)) }, onClear = vm::clearFixedTab, since = state.fixedSince)
                 }
             }
         }
@@ -545,7 +545,7 @@ private fun StatusHeader(state: UiState) {
     }
     val alerts = when {
         !state.watchEnabled -> "Alerts off"
-        state.lastCheck > 0 -> "Alerts on, last ${lastCheckFmt(state.lastCheck)}"
+        state.lastCheck > 0 -> "Alerts on, last scan ${lastCheckFmt(state.lastCheck)}"
         else -> "Alerts on"
     }
     Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp)) {
@@ -562,6 +562,20 @@ private fun StatusHeader(state: UiState) {
             modifier = Modifier.fillMaxWidth(),
             drawStopIndicator = {}, // no dot at the end of the bar
         )
+    }
+}
+
+/**
+ * Items added above (new GIFs, an Undo): if you were at the top, stay at the top so you see them.
+ * Otherwise the list keeps the old first item in place and the added ones end up just out of view.
+ */
+@Composable
+private fun StayAtTop(list: LazyListState, firstKey: String?) {
+    remember(firstKey) {
+        Snapshot.withoutReadObservation {
+            if (list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset == 0) list.requestScrollToItem(0)
+        }
+        firstKey
     }
 }
 
@@ -623,15 +637,7 @@ private fun ToFixList(state: UiState, vm: MainViewModel, onOpen: (Uri) -> Unit, 
         if (state.newTop !in fullyVisibleKeys(list)) vm.showNewPill()
         snapshotFlow { fullyVisibleKeys(list) }.collect { vm.newSeen(it) }
     }
-    // Items added above: if you were at the top, stay at the top so you see them (normally the list
-    // keeps the old first item in place and the new ones end up just out of view).
-    val firstKey = state.toFix.firstOrNull()?.uri?.toString()
-    remember(firstKey) {
-        Snapshot.withoutReadObservation {
-            if (list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset == 0) list.requestScrollToItem(0)
-        }
-        firstKey
-    }
+    StayAtTop(list, state.toFix.firstOrNull()?.uri?.toString())
     val newColor = Color(0xFF2E9E4F)
     // Clipped so the "X new" pill slides away behind the tabs instead of over them.
     Box(Modifier.fillMaxSize().clipToBounds()) {
@@ -706,15 +712,30 @@ private fun FixedList(
     emptyText: String = "Files you fix will be listed here.",
     /** History only: an X on each row removes that entry from the list. */
     onRemove: ((FixRecord) -> Unit)? = null,
+    /** Fixed tab: when it was last cleared (0 = never), for the summary line. */
+    since: Long = 0,
 ) {
     val ctx = LocalContext.current
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp)) {
+    val list = rememberLazyListState()
+    StayAtTop(list, history.firstOrNull()?.let { it.uri + it.fixedAt })
+    LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(vertical = 8.dp)) {
         if (history.isEmpty()) {
             item(key = "empty") { EmptyNote(emptyText, Modifier.emptyAnimation(this)) }
         } else if (onClear != null) {
-            item {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.End) {
-                    TextButton(onClick = onClear) { Text("Clear list") }
+            item(key = "summary") {
+                // "3 fixed since 5:45 PM" on the left, Clear on the right.
+                val n = history.count { it.ok }
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "$n fixed" + if (since > 0) " since ${lastCheckFmt(since)}" else "",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = onClear) { Text("Clear") }
                 }
             }
         }
