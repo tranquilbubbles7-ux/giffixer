@@ -29,12 +29,16 @@ data class UiState(
     /** Fixed files that are no longer in the gallery: uri -> true if in the trash, false if deleted. */
     val gone: Map<String, Boolean> = emptyMap(),
     val lastCheck: Long = 0L,
-)
+    /** The Fixed tab lists only fixes made after this time (its Clear list button sets it). */
+    val fixedSince: Long = 0L,
+) {
+    val fixedTab get() = history.filter { it.fixedAt > fixedSince }
+}
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val ctx get() = getApplication<Application>()
     private val _state = MutableStateFlow(
-        UiState(history = History.load(app), watchEnabled = Watcher.isEnabled(app))
+        UiState(history = History.load(app), watchEnabled = Watcher.isEnabled(app), fixedSince = History.fixedSince(app))
     )
     val state = _state.asStateFlow()
 
@@ -118,6 +122,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(watchEnabled = on) }
     }
 
+    /** Empties the Fixed tab; the full list stays in History. */
+    fun clearFixedTab() {
+        val now = System.currentTimeMillis()
+        History.setFixedSince(ctx, now)
+        _state.update { it.copy(fixedSince = now) }
+    }
+
+    /** Deletes the whole history (asked to confirm first). */
     fun clearHistory() {
         History.clear(ctx)
         _state.update { it.copy(history = emptyList()) }

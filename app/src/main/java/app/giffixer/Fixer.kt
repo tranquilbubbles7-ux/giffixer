@@ -95,7 +95,7 @@ object History {
 
     @Synchronized
     fun add(ctx: Context, records: List<FixRecord>) {
-        val all = (records + load(ctx)).take(2000)
+        val all = (records + load(ctx)).take(20_000)
         file(ctx).writeText(JSONArray(all.map { it.toJson() }).toString())
     }
 
@@ -103,4 +103,8 @@ object History {
     fun clear(ctx: Context) {
         file(ctx).delete()
     }
+
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences("ui", Context.MODE_PRIVATE)
+    fun fixedSince(ctx: Context) = prefs(ctx).getLong("fixedSince", 0L)
+    fun setFixedSince(ctx: Context, ms: Long) = prefs(ctx).edit().putLong("fixedSince", ms).apply()
 }

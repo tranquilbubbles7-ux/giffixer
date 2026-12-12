@@ -89,6 +89,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material3.Icon
+import androidx.activity.compose.BackHandler
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.IconButton
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -166,6 +172,7 @@ fun GifFixerScreen(vm: MainViewModel) {
     val state by vm.state.collectAsStateWithLifecycle()
     val ctx = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
+    var showHistory by rememberSaveable { mutableStateOf(false) }
     var hasAccess by remember { mutableStateOf(hasReadAccess(ctx)) }
     val pager = rememberPagerState(pageCount = { 2 })
     val scope = rememberCoroutineScope()
@@ -256,6 +263,8 @@ fun GifFixerScreen(vm: MainViewModel) {
                         modifier = Modifier.padding(start = 4.dp, bottom = 3.dp),
                     )
                 }
+            }, actions = {
+                IconButton(onClick = { showHistory = true }) { Icon(HistoryIcon, contentDescription = "History") }
             })
         },
         snackbarHost = { SnackbarHost(snackbar) },
@@ -301,12 +310,12 @@ fun GifFixerScreen(vm: MainViewModel) {
                     Tab(selected = pager.currentPage == 0, onClick = { scope.launch { pager.animateScrollToPage(0) } },
                         text = { Text("Found (${state.toFix.size})") })
                     Tab(selected = pager.currentPage == 1, onClick = { scope.launch { pager.animateScrollToPage(1) } },
-                        text = { Text("Fixed (${state.history.count { it.ok }})") })
+                        text = { Text("Fixed (${state.fixedTab.count { it.ok }})") })
                 }
                 // Swipe left/right between the tabs.
                 HorizontalPager(pager, Modifier.weight(1f).fillMaxWidth(), verticalAlignment = Alignment.Top) { page ->
                     if (page == 0) ToFixList(state, onOpen = { openMedia(ctx, it) }, onFix = { askToFix(listOf(it)) })
-                    else FixedList(state.history, state.gone, onOpen = { openMedia(ctx, Uri.parse(it)) }, onClear = vm::clearHistory)
+                    else FixedList(state.fixedTab, state.gone, onOpen = { openMedia(ctx, Uri.parse(it)) }, onClear = vm::clearFixedTab)
                 }
             }
         }
@@ -328,6 +337,61 @@ fun GifFixerScreen(vm: MainViewModel) {
             dismissButton = { TextButton(onClick = notNow) { Text("Not now") } },
         )
     }
+
+    if (showHistory) {
+        BackHandler { showHistory = false }
+        HistoryScreen(state, onBack = { showHistory = false },
+            onOpen = { openMedia(ctx, Uri.parse(it)) }, onClear = vm::clearHistory)
+    }
+}
+
+/** Every file ever fixed. Clearing it asks first. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun HistoryScreen(state: UiState, onBack: () -> Unit, onOpen: (String) -> Unit, onClear: () -> Unit) {
+    var confirm by remember { mutableStateOf(false) }
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("History") },
+                navigationIcon = {
+                    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
+                },
+                actions = {
+                    if (state.history.isNotEmpty()) TextButton(onClick = { confirm = true }) { Text("Clear") }
+                },
+            )
+        },
+    ) { pad ->
+        Box(Modifier.padding(pad)) {
+            FixedList(state.history, state.gone, onOpen = onOpen, onClear = null, emptyText = "No fixed files yet")
+        }
+    }
+    if (confirm) {
+        AlertDialog(
+            onDismissRequest = { confirm = false },
+            title = { Text("Clear history?") },
+            text = { Text("Removes ${state.history.size} item${if (state.history.size == 1) "" else "s"} from History. Your files aren't changed.") },
+            confirmButton = {
+                TextButton(onClick = { confirm = false; onClear() }) {
+                    Text("Clear", color = goneColor())
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
+        )
+    }
+}
+
+/** Material "history" icon (clock with a counter-clockwise arrow). */
+private val HistoryIcon: ImageVector by lazy {
+    ImageVector.Builder("History", 24.dp, 24.dp, 24f, 24f).addPath(
+        addPathNodes(
+            "M13,3c-4.97,0 -9,4.03 -9,9L1,12l3.89,3.89 0.07,0.14L9,12L6,12c0,-3.87 3.13,-7 7,-7s7,3.13 7,7 " +
+                "-3.13,7 -7,7c-1.93,0 -3.68,-0.79 -4.94,-2.06l-1.42,1.42C8.27,19.99 10.51,21 13,21c4.97,0 9,-4.03 " +
+                "9,-9s-4.03,-9 -9,-9zM12,8v5l4.28,2.54 0.72,-1.21 -3.5,-2.08V8H12z"
+        ),
+        fill = SolidColor(Color.Black),
+    ).build()
 }
 
 @Composable
@@ -397,7 +461,7 @@ private fun ScanHeader(state: UiState, onScan: () -> Unit) {
     }
 }
 
-/** Strong red for "Deleted": the theme's error red is too pale to stand out at this size. */
+/** Strong red for "Deleted" and destructive buttons: the theme's error red is too pale. */
 @Composable
 private fun goneColor() = if (isSystemInDarkTheme()) Color(0xFFE5483F) else Color(0xFF9A0E0E)
 
@@ -463,12 +527,18 @@ private fun ToFixList(state: UiState, onOpen: (Uri) -> Unit, onFix: (MediaItem) 
 }
 
 @Composable
-private fun FixedList(history: List<FixRecord>, gone: Map<String, Boolean>, onOpen: (String) -> Unit, onClear: () -> Unit) {
+private fun FixedList(
+    history: List<FixRecord>,
+    gone: Map<String, Boolean>,
+    onOpen: (String) -> Unit,
+    onClear: (() -> Unit)?,
+    emptyText: String = "Files you fix will be listed here.",
+) {
     val ctx = LocalContext.current
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp)) {
         if (history.isEmpty()) {
-            item { EmptyNote("Files you fix will be listed here.") }
-        } else {
+            item { EmptyNote(emptyText) }
+        } else if (onClear != null) {
             item {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.End) {
                     TextButton(onClick = onClear) { Text("Clear list") }
