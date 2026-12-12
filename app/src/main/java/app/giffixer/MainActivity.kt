@@ -61,7 +61,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
@@ -192,13 +191,44 @@ fun GifFixerTheme(content: @Composable () -> Unit) {
     val dark = isSystemInDarkTheme()
     val ctx = LocalContext.current
     val scheme = when {
-        Build.VERSION.SDK_INT >= 31 && dark -> dynamicDarkColorScheme(ctx)
+        dark -> NavyDark
         Build.VERSION.SDK_INT >= 31 -> dynamicLightColorScheme(ctx)
-        dark -> darkColorScheme()
         else -> lightColorScheme()
     }
     MaterialTheme(colorScheme = scheme, content = content)
 }
+
+private val NavyDark = darkColorScheme(
+    primary = Color(0xFF5AA9FF),
+    onPrimary = Color(0xFF06213F),
+    primaryContainer = Color(0xFF1D3B60),
+    onPrimaryContainer = Color(0xFFD2E6FF),
+    inversePrimary = Color(0xFF1F5FA8),
+    secondary = Color(0xFFB4C6E0),
+    onSecondary = Color(0xFF1E2C3F),
+    secondaryContainer = Color(0xFF213049),
+    onSecondaryContainer = Color(0xFFCFE4FF),
+    tertiary = Color(0xFF8FD0C8),
+    onTertiary = Color(0xFF00332F),
+    background = Color(0xFF111720),
+    onBackground = Color(0xFFE1E5EC),
+    surface = Color(0xFF111720),
+    onSurface = Color(0xFFE1E5EC),
+    surfaceVariant = Color(0xFF29313E),
+    onSurfaceVariant = Color(0xFFBDC5D2),
+    surfaceTint = Color(0xFF5AA9FF),
+    surfaceBright = Color(0xFF2E3644),
+    surfaceDim = Color(0xFF111720),
+    surfaceContainerLowest = Color(0xFF0C1118),
+    surfaceContainerLow = Color(0xFF151B25),
+    surfaceContainer = Color(0xFF18202B),
+    surfaceContainerHigh = Color(0xFF1F2733),
+    surfaceContainerHighest = Color(0xFF29313E),
+    inverseSurface = Color(0xFFDDE3EC),
+    inverseOnSurface = Color(0xFF1B212A),
+    outline = Color(0xFF87909E),
+    outlineVariant = Color(0xFF39424F),
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -314,9 +344,7 @@ fun GifFixerScreen(vm: MainViewModel) {
         else vm.setWatch(on)
         scope.launch {
             snackbar.currentSnackbarData?.dismiss()
-            snackbar.showSnackbar(
-                "Notifications when GIFs are saved as .jpg ${if (on) "enabled" else "disabled"}"
-            )
+            snackbar.showSnackbar(if (on) "Notifications when GIFs are saved as .jpg enabled" else "Save alerts off")
         }
     }
 
