@@ -76,6 +76,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -109,6 +110,8 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.SnackbarData
 import androidx.compose.material3.ButtonDefaults
@@ -296,6 +299,16 @@ fun GifFixerScreen(vm: MainViewModel) {
         }
     }
 
+    // The bell in the top bar. A small notice confirms the change, since it's only an icon.
+    fun setAlerts(on: Boolean) {
+        if (on && Build.VERSION.SDK_INT >= 33) notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        else vm.setWatch(on)
+        scope.launch {
+            snackbar.currentSnackbarData?.dismiss()
+            snackbar.showSnackbar(if (on) "Alerts on" else "Alerts off")
+        }
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(title = {
@@ -309,6 +322,16 @@ fun GifFixerScreen(vm: MainViewModel) {
                     )
                 }
             }, actions = {
+                if (hasAccess) {
+                    IconButton(onClick = vm::rescan, enabled = !state.scanning && !state.fixing) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Rescan")
+                    }
+                    IconButton(onClick = { setAlerts(!state.watchEnabled) }) {
+                        if (state.watchEnabled) Icon(Icons.Filled.Notifications, contentDescription = "Turn off alerts",
+                            tint = MaterialTheme.colorScheme.primary)
+                        else Icon(BellOffIcon, contentDescription = "Turn on alerts")
+                    }
+                }
                 IconButton(onClick = { showHistory = true }) { Icon(HistoryIcon, contentDescription = "History") }
             })
         },
@@ -346,11 +369,7 @@ fun GifFixerScreen(vm: MainViewModel) {
                     },
                 )
             } else {
-                ScanHeader(state, onScan = vm::rescan)
-                WatchRow(state.watchEnabled, state.lastCheck) { on ->
-                    if (on && Build.VERSION.SDK_INT >= 33) notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                    else vm.setWatch(on)
-                }
+                StatusHeader(state)
                 if (MediaAccess.canOffer && !canManageMedia) StopAskingRow(onTurnOn = ::openManageMedia)
                 TabRow(selectedTabIndex = pager.currentPage) {
                     Tab(selected = pager.currentPage == 0, onClick = { scope.launch { pager.animateScrollToPage(0) } },
@@ -441,6 +460,20 @@ private fun HistoryScreen(
     }
 }
 
+/** Material "notifications_off" icon (bell with a slash), for alerts turned off. */
+private val BellOffIcon: ImageVector by lazy {
+    ImageVector.Builder("BellOff", 24.dp, 24.dp, 24f, 24f).addPath(
+        addPathNodes(
+            "M20,18.69L7.84,6.14 5.27,3.49 4,4.76l2.8,2.8v0.01c-0.52,0.99 -0.8,2.16 -0.8,3.42v5l-2,2v1h13.73l2,2" +
+                "L21,19.72l-1,-1.03zM12,22c1.11,0 2,-0.89 2,-2h-4c0,1.11 0.89,2 2,2zM18,14.68L18,11c0,-3.08 " +
+                "-1.64,-5.64 -4.5,-6.32L13.5,4c0,-0.83 -0.67,-1.5 -1.5,-1.5s-1.5,0.67 -1.5,1.5v0.68c-0.15,0.03 " +
+                "-0.29,0.08 -0.42,0.12 -0.1,0.03 -0.2,0.07 -0.3,0.11h-0.01c-0.01,0 -0.01,0 -0.02,0.01 -0.23,0.09 " +
+                "-0.46,0.2 -0.68,0.31 0,0 -0.01,0 -0.01,0.01L18,14.68z"
+        ),
+        fill = SolidColor(Color.Black),
+    ).build()
+}
+
 /** Material "history" icon (clock with a counter-clockwise arrow). */
 private val HistoryIcon: ImageVector by lazy {
     ImageVector.Builder("History", 24.dp, 24.dp, 24f, 24f).addPath(
@@ -489,8 +522,9 @@ private fun AccessCard(onAllow: () -> Unit, onSettings: () -> Unit) {
     }
 }
 
+/** One line under the top bar: scan result and alert status, with the scan's progress bar. */
 @Composable
-private fun ScanHeader(state: UiState, onScan: () -> Unit) {
+private fun StatusHeader(state: UiState) {
     // The bar always takes its space, so nothing below it moves when a scan starts or ends.
     val target = when {
         state.scanning && state.total > 0 -> state.checked.toFloat() / state.total
@@ -499,27 +533,26 @@ private fun ScanHeader(state: UiState, onScan: () -> Unit) {
         else -> 0f
     }
     val progress by animateFloatAsState(target, tween(if (target == 0f) 0 else 600), label = "scan")
-    Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 6.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                when {
-                    // Counts only when the scan is slow enough to read them (e.g. the first one).
-                    state.scanning && state.slowScan && state.total > 0 ->
-                        "Checking ${state.checked} of ${state.total} JPGs…"
-                    state.scanning -> "Scanning…"
-                    state.scannedOnce -> "${state.total} JPG${if (state.total == 1) "" else "s"} checked"
-                    else -> "Not scanned yet"
-                },
-                style = MaterialTheme.typography.bodyMedium,
-                modifier = Modifier.weight(1f),
-            )
-            OutlinedButton(
-                onClick = onScan,
-                enabled = !state.scanning && !state.fixing,
-                contentPadding = PaddingValues(horizontal = 16.dp),
-                modifier = Modifier.height(34.dp),
-            ) { Text("Rescan") }
-        }
+    val scan = when {
+        // Counts only when the scan is slow enough to read them (e.g. the first one).
+        state.scanning && state.slowScan && state.total > 0 -> "Checking ${state.checked} of ${state.total} JPGs…"
+        state.scanning -> "Scanning…"
+        state.scannedOnce -> "${state.total} JPG${if (state.total == 1) "" else "s"} checked"
+        else -> "Not scanned yet"
+    }
+    val alerts = when {
+        !state.watchEnabled -> "Alerts off"
+        state.lastCheck > 0 -> "Alerts on, last ${lastCheckFmt(state.lastCheck)}"
+        else -> "Alerts on"
+    }
+    Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp)) {
+        Text(
+            "$scan · $alerts",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
         Spacer(Modifier.height(6.dp))
         LinearProgressIndicator(
             progress = { progress },
@@ -573,25 +606,6 @@ private fun lastCheckFmt(ms: Long): String =
     else dateTimeFmt.format(Date(ms))
 
 @Composable
-private fun WatchRow(enabled: Boolean, lastCheck: Long, onChange: (Boolean) -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().clickable { onChange(!enabled) }.padding(horizontal = 16.dp, vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text("New GIF alerts", style = MaterialTheme.typography.bodyLarge)
-            Text(
-                if (enabled && lastCheck > 0) "Last checked ${lastCheckFmt(lastCheck)}"
-                else "Notify me when a GIF is saved as .jpg",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        Switch(checked = enabled, onCheckedChange = onChange)
-    }
-}
-
-@Composable
 private fun ToFixList(state: UiState, vm: MainViewModel, onOpen: (Uri) -> Unit, onFix: (MediaItem) -> Unit, onTrash: (MediaItem) -> Unit) {
     val ctx = LocalContext.current
     val list = rememberLazyListState()
@@ -607,7 +621,8 @@ private fun ToFixList(state: UiState, vm: MainViewModel, onOpen: (Uri) -> Unit, 
         snapshotFlow { fullyVisibleKeys(list) }.collect { vm.newSeen(it) }
     }
     val newColor = Color(0xFF2E9E4F)
-    Box(Modifier.fillMaxSize()) {
+    // Clipped so the "X new" pill slides away behind the tabs instead of over them.
+    Box(Modifier.fillMaxSize().clipToBounds()) {
     LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(vertical = 8.dp)) {
         if (state.toFix.isEmpty()) {
             item {
@@ -648,9 +663,10 @@ private fun ToFixList(state: UiState, vm: MainViewModel, onOpen: (Uri) -> Unit, 
         visible = state.newPill,
         enter = slideInVertically { -it } + fadeIn(),
         exit = slideOutVertically { -it } + fadeOut(),
-        modifier = Modifier.align(Alignment.TopCenter).padding(top = 8.dp),
+        modifier = Modifier.align(Alignment.TopCenter),
     ) {
         Surface(
+            modifier = Modifier.padding(top = 8.dp),
             shape = RoundedCornerShape(50),
             color = MaterialTheme.colorScheme.primary,
             contentColor = MaterialTheme.colorScheme.onPrimary,

@@ -80,7 +80,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var alerted = emptySet<String>()
 
     /** The app is on screen: the alert's GIFs are now in the list. */
-    fun appResumed() = Watcher.seenAll(ctx)
+    fun appResumed() {
+        Watcher.seenAll(ctx)
+        // Back in the app after saving something: refresh the list if there are new pictures.
+        val s = _state.value
+        if (!s.scannedOnce || s.scanning || s.fixing || s.pendingRequest != null || s.trashRequest != null) return
+        viewModelScope.launch {
+            val newest = withContext(Dispatchers.IO) { runCatching { GifScanner.newestId(ctx.contentResolver) }.getOrNull() }
+            if (newest != null && newest > scannedNewestId) scan(markNew = true)
+        }
+    }
+
+    /** Newest picture ID when the list was last scanned. */
+    private var scannedNewestId = Long.MAX_VALUE
     private var pillShownAt = 0L
 
     /** The list is scrolled away from the new items: point up to them. */
@@ -126,7 +138,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Rescan button: same scan, but tells you how many new items it added to the list. */
     fun rescan() = scan(rescan = true)
 
-    fun scan(rescan: Boolean = false) {
+    /**
+     * [rescan]: from the Rescan button; new items get the pill even if they're in view.
+     * [markNew]: highlight new items, and show the pill only if they're out of view.
+     */
+    fun scan(rescan: Boolean = false, markNew: Boolean = false) {
         if (_state.value.scanning) return
         val hadList = _state.value.scannedOnce
         val before = _state.value.toFix.map { it.uri.toString() }.toSet()
@@ -138,6 +154,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update { if (it.scanning) it.copy(slowScan = true) else it }
             }
             val found = withContext(Dispatchers.IO) {
+                runCatching { scannedNewestId = GifScanner.newestId(ctx.contentResolver) }
                 runCatching {
                     GifScanner.scanAll(ctx) { c, t -> _state.update { it.copy(checked = c, total = t) } }
                 }.getOrElse { emptyList() }
@@ -147,7 +164,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             slow.cancel()
             val fromAlert = alertPending
             alertPending = false
-            val newUris = if (!rescan && !fromAlert) emptySet() else found.map { it.uri.toString() }.filter { u ->
+            val newUris = if (!rescan && !markNew && !fromAlert) emptySet() else found.map { it.uri.toString() }.filter { u ->
                 // Not in the list before this scan; when the app was just opened by the alert,
                 // there was no list yet, so use the files the alert was about.
                 if (hadList) u !in before else u in alerted
