@@ -374,13 +374,13 @@ private fun ScanHeader(state: UiState, onScan: () -> Unit) {
                 when {
                     state.scanning && state.total > 0 -> "Checking ${state.checked} of ${state.total} JPGs…"
                     state.scanning -> "Looking for JPGs…"
-                    state.scannedOnce -> "Checked ${state.total} JPG${if (state.total == 1) "" else "s"} on your phone."
+                    state.scannedOnce -> "${state.total} JPG${if (state.total == 1) "" else "s"} checked"
                     else -> "Not scanned yet."
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 modifier = Modifier.weight(1f),
             )
-            OutlinedButton(onClick = onScan, enabled = !state.scanning && !state.fixing) { Text("Scan again") }
+            OutlinedButton(onClick = onScan, enabled = !state.scanning && !state.fixing) { Text("Rescan") }
         }
         if (state.scanning) {
             Spacer(Modifier.height(8.dp))
@@ -397,6 +397,10 @@ private fun ScanHeader(state: UiState, onScan: () -> Unit) {
     }
 }
 
+/** Strong red for "Deleted": the theme's error red is too pale to stand out at this size. */
+@Composable
+private fun goneColor() = if (isSystemInDarkTheme()) Color(0xFFE5483F) else Color(0xFF9A0E0E)
+
 private fun lastCheckFmt(ms: Long): String =
     if (android.text.format.DateUtils.isToday(ms)) DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(ms))
     else dateTimeFmt.format(Date(ms))
@@ -408,9 +412,9 @@ private fun WatchRow(enabled: Boolean, lastCheck: Long, onChange: (Boolean) -> U
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text("Alert me about new ones", style = MaterialTheme.typography.bodyLarge)
+            Text("New GIF alerts", style = MaterialTheme.typography.bodyLarge)
             Text(
-                "Get a notification when a GIF is saved as a JPG.",
+                "Notify me when a GIF is saved as .jpg",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -435,7 +439,7 @@ private fun ToFixList(state: UiState, onOpen: (Uri) -> Unit, onFix: (MediaItem) 
                 EmptyNote(
                     when {
                         state.scanning -> "Scanning…"
-                        state.scannedOnce -> "No GIFs saved as JPG. You're all set!"
+                        state.scannedOnce -> "No GIFs saved as .jpg"
                         else -> ""
                     }
                 )
@@ -474,8 +478,8 @@ private fun FixedList(history: List<FixRecord>, gone: Map<String, Boolean>, onOp
         items(history, key = { it.uri + it.fixedAt }) { r ->
             val trashed = gone[r.uri]
             val (status, color) = when {
-                trashed == true -> "In the trash" to MaterialTheme.colorScheme.error
-                trashed == false -> "Deleted" to MaterialTheme.colorScheme.error
+                trashed == true -> "In the trash" to goneColor()
+                trashed == false -> "Deleted" to goneColor()
                 !r.ok -> "Couldn't fix: ${r.error}" to MaterialTheme.colorScheme.error
                 !r.datesKept -> "Renamed, but Android changed its date" to MaterialTheme.colorScheme.tertiary
                 else -> null to Color.Unspecified
@@ -556,7 +560,7 @@ private fun MediaRow(
                 )
             }
             if (statusLine != null) {
-                Text(statusLine, style = MaterialTheme.typography.bodySmall, color = statusColor)
+                Text(statusLine, style = MaterialTheme.typography.bodySmall, color = statusColor, fontWeight = FontWeight.Medium)
             }
         }
         trailing?.invoke()

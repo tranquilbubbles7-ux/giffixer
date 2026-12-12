@@ -67,8 +67,8 @@ object Watcher {
                     JobInfo.TriggerContentUri.FLAG_NOTIFY_FOR_DESCENDANTS,
                 )
             )
-            .setTriggerContentUpdateDelay(3_000)
-            .setTriggerContentMaxDelay(20_000)
+            .setTriggerContentUpdateDelay(1_000)
+            .setTriggerContentMaxDelay(5_000)
             .build()
         jobs(ctx).schedule(job)
     }
@@ -153,11 +153,11 @@ object Notifier {
         val pi = PendingIntent.getActivity(
             ctx, 0, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val title = if (count == 1) "A GIF was saved as a JPG" else "$count GIFs were saved as JPGs"
+        val title = if (count == 1) "GIF saved as .jpg" else "$count GIFs saved as .jpg"
         val n = NotificationCompat.Builder(ctx, CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_gif)
             .setContentTitle(title)
-            .setContentText("Tap to see them")
+            .setContentText("Tap to review")
             .setContentIntent(pi)
             .setAutoCancel(true)
             .build()
