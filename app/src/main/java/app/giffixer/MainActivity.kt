@@ -84,6 +84,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.ui.text.style.TextAlign
+import kotlin.math.roundToInt
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
@@ -308,7 +311,7 @@ fun GifFixerScreen(vm: MainViewModel) {
         else vm.setWatch(on)
         scope.launch {
             snackbar.currentSnackbarData?.dismiss()
-            snackbar.showSnackbar(if (on) "Alerts on" else "Alerts off")
+            snackbar.showSnackbar(if (on) "Save alerts on: get notified when a GIF is saved as .jpg" else "Save alerts off")
         }
     }
 
@@ -330,9 +333,9 @@ fun GifFixerScreen(vm: MainViewModel) {
                         Icon(Icons.Filled.Refresh, contentDescription = "Rescan")
                     }
                     IconButton(onClick = { setAlerts(!state.watchEnabled) }) {
-                        if (state.watchEnabled) Icon(Icons.Filled.Notifications, contentDescription = "Turn off alerts",
+                        if (state.watchEnabled) Icon(Icons.Filled.Notifications, contentDescription = "Turn off save alerts",
                             tint = MaterialTheme.colorScheme.primary)
-                        else Icon(BellOffIcon, contentDescription = "Turn on alerts")
+                        else Icon(BellOffIcon, contentDescription = "Turn on save alerts")
                     }
                 }
                 IconButton(onClick = { showHistory = true }) { Icon(HistoryIcon, contentDescription = "History") }
@@ -544,9 +547,9 @@ private fun StatusHeader(state: UiState) {
         else -> "Not scanned yet"
     }
     val alerts = when {
-        !state.watchEnabled -> "Alerts off"
-        state.lastCheck > 0 -> "Alerts on, last scan ${lastCheckFmt(state.lastCheck)}"
-        else -> "Alerts on"
+        !state.watchEnabled -> "Save alerts off"
+        state.lastCheck > 0 -> "Save alerts on, last scan ${lastCheckFmt(state.lastCheck)}"
+        else -> "Save alerts on"
     }
     Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp)) {
         Text(
@@ -556,26 +559,50 @@ private fun StatusHeader(state: UiState) {
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        Spacer(Modifier.height(6.dp))
-        LinearProgressIndicator(
-            progress = { progress },
-            modifier = Modifier.fillMaxWidth(),
-            drawStopIndicator = {}, // no dot at the end of the bar
-        )
+        Spacer(Modifier.height(4.dp))
+        // The percentage makes a full bar read as "done" rather than a plain line.
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier.weight(1f),
+                drawStopIndicator = {}, // no dot at the end of the bar
+            )
+            Text(
+                "${(progress * 100).roundToInt()}%",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.End,
+                modifier = Modifier.width(36.dp),
+            )
+        }
     }
 }
 
 /**
- * Items added above (new GIFs, an Undo): if you were at the top, stay at the top so you see them.
- * Otherwise the list keeps the old first item in place and the added ones end up just out of view.
+ * Keeps added items in view. Normally the list holds the current top item in place, so anything
+ * added at or above it ends up just off screen.
+ * - At the very top: stay at the top, so new GIFs show up there.
+ * - One item put back (Undo) right where the top visible row is: it takes that spot, at the same
+ *   scroll position, and the rest moves down.
+ * [header] is how many rows come before the items (e.g. the Fixed tab's summary line).
  */
 @Composable
-private fun StayAtTop(list: LazyListState, firstKey: String?) {
-    remember(firstKey) {
+private fun KeepAddedInView(list: LazyListState, keys: List<String>, header: Int = 0) {
+    val last = remember { arrayOfNulls<Set<String>>(1) }
+    remember(keys) {
+        val before = last[0]
+        last[0] = keys.toSet()
         Snapshot.withoutReadObservation {
-            if (list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset == 0) list.requestScrollToItem(0)
+            val first = list.firstVisibleItemIndex
+            val offset = list.firstVisibleItemScrollOffset
+            val added = if (before == null) emptyList() else keys.filter { it !in before }
+            when {
+                added.isEmpty() -> {}
+                first == 0 && offset == 0 -> list.requestScrollToItem(0)
+                added.size == 1 && keys.indexOf(added[0]) + header == first -> list.requestScrollToItem(first, offset)
+            }
         }
-        firstKey
+        keys
     }
 }
 
@@ -596,10 +623,12 @@ private fun CompactNotice(data: SnackbarData) {
         contentColor = MaterialTheme.colorScheme.inverseOnSurface,
         shadowElevation = 4.dp,
     ) {
-        Row(Modifier.height(32.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.heightIn(min = 32.dp).height(IntrinsicSize.Min), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 data.visuals.message, style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.padding(start = 14.dp, end = if (data.visuals.actionLabel != null) 4.dp else 14.dp),
+                modifier = Modifier.weight(1f, fill = false).padding(
+                    start = 14.dp, end = if (data.visuals.actionLabel != null) 4.dp else 14.dp, top = 6.dp, bottom = 6.dp,
+                ),
             )
             data.visuals.actionLabel?.let { label ->
                 Text(
@@ -637,7 +666,7 @@ private fun ToFixList(state: UiState, vm: MainViewModel, onOpen: (Uri) -> Unit, 
         if (state.newTop !in fullyVisibleKeys(list)) vm.showNewPill()
         snapshotFlow { fullyVisibleKeys(list) }.collect { vm.newSeen(it) }
     }
-    StayAtTop(list, state.toFix.firstOrNull()?.uri?.toString())
+    KeepAddedInView(list, state.toFix.map { it.uri.toString() })
     val newColor = Color(0xFF2E9E4F)
     // Clipped so the "X new" pill slides away behind the tabs instead of over them.
     Box(Modifier.fillMaxSize().clipToBounds()) {
@@ -717,7 +746,7 @@ private fun FixedList(
 ) {
     val ctx = LocalContext.current
     val list = rememberLazyListState()
-    StayAtTop(list, history.firstOrNull()?.let { it.uri + it.fixedAt })
+    KeepAddedInView(list, history.map { it.uri + it.fixedAt }, header = if (onClear != null) 1 else 0)
     LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(vertical = 8.dp)) {
         if (history.isEmpty()) {
             item(key = "empty") { EmptyNote(emptyText, Modifier.emptyAnimation(this)) }
