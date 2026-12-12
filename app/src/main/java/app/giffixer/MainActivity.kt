@@ -95,6 +95,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -397,13 +399,13 @@ private val HistoryIcon: ImageVector by lazy {
 @Composable
 private fun StopAskingRow(onTurnOn: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
             Text("Fix without asking", style = MaterialTheme.typography.bodyLarge)
             Text(
-                "Android asks before each fix. Turn on media management to skip it.",
+                "Skip Android's prompt before each fix",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -432,32 +434,38 @@ private fun AccessCard(onAllow: () -> Unit, onSettings: () -> Unit) {
 
 @Composable
 private fun ScanHeader(state: UiState, onScan: () -> Unit) {
-    Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+    // The bar always takes its space, so nothing below it moves when a scan starts or ends.
+    val target = when {
+        state.scanning && state.total > 0 -> state.checked.toFloat() / state.total
+        state.scanning -> 0f
+        state.scannedOnce -> 1f
+        else -> 0f
+    }
+    val progress by animateFloatAsState(target, tween(if (target == 0f) 0 else 600), label = "scan")
+    Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 when {
-                    state.scanning && state.total > 0 -> "Checking ${state.checked} of ${state.total} JPGs…"
-                    state.scanning -> "Looking for JPGs…"
+                    state.scanning -> "Scanning…"
                     state.scannedOnce -> "${state.total} JPG${if (state.total == 1) "" else "s"} checked"
-                    else -> "Not scanned yet."
+                    else -> "Not scanned yet"
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 modifier = Modifier.weight(1f),
             )
-            OutlinedButton(onClick = onScan, enabled = !state.scanning && !state.fixing) { Text("Rescan") }
+            OutlinedButton(
+                onClick = onScan,
+                enabled = !state.scanning && !state.fixing,
+                contentPadding = PaddingValues(horizontal = 16.dp),
+                modifier = Modifier.height(34.dp),
+            ) { Text("Rescan") }
         }
-        if (state.scanning) {
-            Spacer(Modifier.height(8.dp))
-            if (state.total > 0) {
-                LinearProgressIndicator(
-                    progress = { state.checked.toFloat() / state.total },
-                    modifier = Modifier.fillMaxWidth(),
-                    drawStopIndicator = {}, // no dot at the end of the bar
-                )
-            } else {
-                LinearProgressIndicator(Modifier.fillMaxWidth())
-            }
-        }
+        Spacer(Modifier.height(6.dp))
+        LinearProgressIndicator(
+            progress = { progress },
+            modifier = Modifier.fillMaxWidth(),
+            drawStopIndicator = {}, // no dot at the end of the bar
+        )
     }
 }
 
@@ -472,23 +480,17 @@ private fun lastCheckFmt(ms: Long): String =
 @Composable
 private fun WatchRow(enabled: Boolean, lastCheck: Long, onChange: (Boolean) -> Unit) {
     Row(
-        Modifier.fillMaxWidth().clickable { onChange(!enabled) }.padding(horizontal = 16.dp, vertical = 8.dp),
+        Modifier.fillMaxWidth().clickable { onChange(!enabled) }.padding(horizontal = 16.dp, vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
             Text("New GIF alerts", style = MaterialTheme.typography.bodyLarge)
             Text(
-                "Notify me when a GIF is saved as .jpg",
+                if (enabled && lastCheck > 0) "Last checked ${lastCheckFmt(lastCheck)}"
+                else "Notify me when a GIF is saved as .jpg",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            if (enabled && lastCheck > 0) {
-                Text(
-                    "Last checked ${lastCheckFmt(lastCheck)}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                )
-            }
         }
         Switch(checked = enabled, onCheckedChange = onChange)
     }

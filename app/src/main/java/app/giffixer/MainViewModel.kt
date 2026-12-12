@@ -6,6 +6,7 @@ import android.provider.MediaStore
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -68,11 +69,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (_state.value.scanning) return
         viewModelScope.launch {
             _state.update { it.copy(scanning = true, checked = 0, total = 0) }
+            val started = System.currentTimeMillis()
             val found = withContext(Dispatchers.IO) {
                 runCatching {
                     GifScanner.scanAll(ctx) { c, t -> _state.update { it.copy(checked = c, total = t) } }
                 }.getOrElse { emptyList() }
             }
+            // A cached scan takes milliseconds; stay on "Scanning" long enough to read and see the bar fill.
+            delay(800 - (System.currentTimeMillis() - started))
             _state.update { it.copy(scanning = false, scannedOnce = true, toFix = found) }
         }
     }
