@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyItemScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -118,6 +119,7 @@ import androidx.compose.material3.ButtonDefaults
 import kotlinx.coroutines.delay
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.wrapContentHeight
@@ -279,6 +281,7 @@ fun GifFixerScreen(vm: MainViewModel) {
         vm.refreshGone() // files may have been deleted in the gallery meanwhile
         vm.refreshLastCheck()
     }
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { vm.appPaused() }
     LaunchedEffect(state.history) { vm.refreshGone() }
     val locationLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
     LaunchedEffect(hasAccess) {
@@ -620,14 +623,24 @@ private fun ToFixList(state: UiState, vm: MainViewModel, onOpen: (Uri) -> Unit, 
         if (state.newTop !in fullyVisibleKeys(list)) vm.showNewPill()
         snapshotFlow { fullyVisibleKeys(list) }.collect { vm.newSeen(it) }
     }
+    // Items added above: if you were at the top, stay at the top so you see them (normally the list
+    // keeps the old first item in place and the new ones end up just out of view).
+    val firstKey = state.toFix.firstOrNull()?.uri?.toString()
+    remember(firstKey) {
+        Snapshot.withoutReadObservation {
+            if (list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset == 0) list.requestScrollToItem(0)
+        }
+        firstKey
+    }
     val newColor = Color(0xFF2E9E4F)
     // Clipped so the "X new" pill slides away behind the tabs instead of over them.
     Box(Modifier.fillMaxSize().clipToBounds()) {
     LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(vertical = 8.dp)) {
         if (state.toFix.isEmpty()) {
-            item {
+            item(key = "empty") {
                 EmptyNote(
-                    when {
+                    modifier = Modifier.emptyAnimation(this),
+                    text = when {
                         state.scanning -> "Scanning…"
                         state.scannedOnce -> "No GIFs saved as .jpg"
                         else -> ""
@@ -641,6 +654,7 @@ private fun ToFixList(state: UiState, vm: MainViewModel, onOpen: (Uri) -> Unit, 
                 if (key in newUris) 1f else 0f, tween(2500, delayMillis = 800), label = "new",
             )
             MediaRow(
+                modifier = Modifier.rowAnimation(this),
                 highlight = newColor.copy(alpha = 0.28f * tint),
                 model = item.uri,
                 title = item.name,
@@ -696,7 +710,7 @@ private fun FixedList(
     val ctx = LocalContext.current
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp)) {
         if (history.isEmpty()) {
-            item { EmptyNote(emptyText) }
+            item(key = "empty") { EmptyNote(emptyText, Modifier.emptyAnimation(this)) }
         } else if (onClear != null) {
             item {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.End) {
@@ -714,6 +728,7 @@ private fun FixedList(
                 else -> null to Color.Unspecified
             }
             MediaRow(
+                modifier = Modifier.rowAnimation(this),
                 model = Uri.parse(r.uri),
                 title = r.newName,
                 lines = listOf(
@@ -754,9 +769,11 @@ private fun MediaRow(
     missing: Boolean = false,
     /** Row background (green for new items). */
     highlight: Color = Color.Transparent,
+    modifier: Modifier = Modifier,
 ) {
     var fitted by rememberSaveable { mutableStateOf(false) }
     var cutOff by remember { mutableStateOf(false) }
+    Column(modifier) {
     Row(
         Modifier.fillMaxWidth()
             .background(highlight)
@@ -806,6 +823,17 @@ private fun MediaRow(
         trailing?.invoke()
     }
     HorizontalDivider(Modifier.padding(start = 92.dp))
+    }
+}
+
+/** The empty-list note waits for the last row to fade out before it fades in. */
+private fun Modifier.emptyAnimation(scope: LazyItemScope) = with(scope) {
+    animateItem(fadeInSpec = tween(250, delayMillis = 250), placementSpec = null, fadeOutSpec = tween(150))
+}
+
+/** Removed rows fade out and the rest slide up into place. */
+private fun Modifier.rowAnimation(scope: LazyItemScope) = with(scope) {
+    animateItem(fadeInSpec = tween(250), placementSpec = tween(300), fadeOutSpec = tween(250))
 }
 
 /**
@@ -831,12 +859,12 @@ private fun FitTitle(text: String, fitted: Boolean, onCutOff: (Boolean) -> Unit)
 }
 
 @Composable
-private fun EmptyNote(text: String) {
+private fun EmptyNote(text: String, modifier: Modifier = Modifier) {
     Text(
         text,
         style = MaterialTheme.typography.bodyLarge,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.fillMaxWidth().padding(32.dp),
+        modifier = modifier.fillMaxWidth().padding(32.dp),
     )
 }
 

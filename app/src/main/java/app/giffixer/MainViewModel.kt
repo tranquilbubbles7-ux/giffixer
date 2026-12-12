@@ -1,5 +1,9 @@
 package app.giffixer
 
+import kotlinx.coroutines.Job
+import android.os.Looper
+import android.os.Handler
+import android.database.ContentObserver
 import android.app.Application
 import android.content.IntentSender
 import android.provider.MediaStore
@@ -81,8 +85,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The app is on screen: the alert's GIFs are now in the list. */
     fun appResumed() {
+        Watcher.appVisible = true
         Watcher.seenAll(ctx)
         // Back in the app after saving something: refresh the list if there are new pictures.
+        refreshIfNew()
+    }
+
+    fun appPaused() { Watcher.appVisible = false }
+
+    /** Rescans only if a picture was added since the last scan. New ones are highlighted. */
+    private fun refreshIfNew() {
         val s = _state.value
         if (!s.scannedOnce || s.scanning || s.fixing || s.pendingRequest != null || s.trashRequest != null) return
         viewModelScope.launch {
@@ -91,15 +103,32 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Items trashed or fixed (null) or restored (the item) since the current scan started. */
+    private val removedMidScan = HashMap<String, MediaItem?>()
+
     /** Newest picture ID when the list was last scanned. */
     private var scannedNewestId = Long.MAX_VALUE
-    private var pillShownAt = 0L
+
+    // While the app is open, pick up GIFs as they're saved (instead of an alert).
+    private val mediaObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) {
+            if (!Watcher.appVisible) return
+            liveJob?.cancel()
+            liveJob = viewModelScope.launch { delay(700); refreshIfNew() } // a save sends several changes
+        }
+    }
+    private var liveJob: Job? = null
+
+    init {
+        ctx.contentResolver.registerContentObserver(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, mediaObserver)
+    }
+
+    override fun onCleared() = ctx.contentResolver.unregisterContentObserver(mediaObserver)
 
     /** The list is scrolled away from the new items: point up to them. */
     fun showNewPill() {
         val s = _state.value
         if (s.newTop != null && s.newTop in s.newUris && !s.newPill) {
-            pillShownAt = System.currentTimeMillis()
             _state.update { it.copy(newPill = true) }
         }
     }
@@ -112,14 +141,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val hit = keys intersect s.newUris
         if (hit.isEmpty()) return
         _state.update { it.copy(newUris = it.newUris - hit) }
-        if (s.newPill && s.newTop in hit) {
-            val event = s.newFoundEvent
-            viewModelScope.launch {
-                // Leave the pill up long enough to read, even if the items were already in view.
-                delay((2500 - (System.currentTimeMillis() - pillShownAt)).coerceAtLeast(0))
-                if (_state.value.newFoundEvent == event) hideNewPill()
-            }
-        }
+        if (s.newPill && s.newTop in hit) hideNewPill()
     }
 
     /** Looks up which fixed files were deleted since, so the Fixed tab can say so. */
@@ -147,13 +169,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val hadList = _state.value.scannedOnce
         val before = _state.value.toFix.map { it.uri.toString() }.toSet()
         viewModelScope.launch {
+            removedMidScan.clear()
             _state.update { it.copy(scanning = true, slowScan = false, checked = 0, total = 0) }
             val started = System.currentTimeMillis()
             val slow = launch {
                 delay(1000)
                 _state.update { if (it.scanning) it.copy(slowScan = true) else it }
             }
-            val found = withContext(Dispatchers.IO) {
+            val scanned = withContext(Dispatchers.IO) {
                 runCatching { scannedNewestId = GifScanner.newestId(ctx.contentResolver) }
                 runCatching {
                     GifScanner.scanAll(ctx) { c, t -> _state.update { it.copy(checked = c, total = t) } }
@@ -162,6 +185,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // A cached scan takes milliseconds; stay on "Scanning" long enough to read and see the bar fill.
             delay(800 - (System.currentTimeMillis() - started))
             slow.cancel()
+            // Trashed, restored or fixed while the scan ran: the scan saw them as they were before.
+            val restored = removedMidScan.values.filterNotNull().filter { r -> scanned.none { it.uri == r.uri } }
+            val found = (scanned.filterNot { it.uri.toString() in removedMidScan && removedMidScan[it.uri.toString()] == null } + restored)
+                .sortedByDescending { it.dateAdded }
             val fromAlert = alertPending
             alertPending = false
             val newUris = if (!rescan && !markNew && !fromAlert) emptySet() else found.map { it.uri.toString() }.filter { u ->
@@ -175,11 +202,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     scanning = false, slowScan = false, scannedOnce = true, toFix = found,
                     newUris = newUris, newFoundEvent = it.newFoundEvent + 1, newCount = newUris.size,
                     newTop = found.first { f -> f.uri.toString() in newUris }.uri.toString(),
-                    // Rescan always says how many it found; for an alert the list decides (see showNewPill).
-                    newPill = rescan,
+                    // The list shows the pill only if the new items are out of view (see showNewPill).
+                    newPill = false,
                 )
             }
-            if (rescan && newUris.isNotEmpty()) pillShownAt = System.currentTimeMillis()
+            // Something may have been saved while this scan ran.
+            if (Watcher.appVisible) refreshIfNew()
         }
     }
 
@@ -212,6 +240,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (failed > 0) append(", $failed couldn't be fixed")
                 append(".")
             }
+            fixed.forEach { removedMidScan[it] = null }
             _state.update { s ->
                 s.copy(
                     fixing = false,
@@ -282,6 +311,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val item = trashing ?: return
         trashing = null
         if (!ok) return
+        removedMidScan[item.uri.toString()] = if (restoring) item else null
         _state.update { s ->
             if (restoring) s.copy(toFix = (s.toFix + item).sortedByDescending { it.dateAdded })
             else s.copy(toFix = s.toFix.filterNot { it.uri == item.uri }, trashed = item)

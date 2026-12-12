@@ -25,6 +25,9 @@ import kotlin.concurrent.thread
  * Nothing runs between saves.
  */
 object Watcher {
+    /** The app is on screen: it shows new GIFs itself, so no alert. */
+    @Volatile var appVisible = false
+
     private const val PREFS = "watcher"
     // Two job ids that take turns: the next one is armed before the current one looks,
     // so a picture saved while a check is running still wakes the app.
@@ -122,6 +125,10 @@ object Watcher {
         val gifs = results.filterValues { it }.keys
         val fresh = gifs - notified(ctx)
         setNotified(ctx, gifs)
+        if (appVisible) { // they show up in the open app instead
+            prefs(ctx).edit().putStringSet("seenInApp", gifs).apply()
+            return
+        }
         prefs(ctx).edit().putStringSet("seenInApp", seenInApp(ctx) intersect gifs).apply()
         if (fresh.isNotEmpty()) Notifier.show(ctx, (gifs - seenInApp(ctx)).size)
     }
