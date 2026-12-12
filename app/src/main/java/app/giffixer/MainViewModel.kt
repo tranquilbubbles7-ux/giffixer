@@ -35,9 +35,19 @@ data class UiState(
     val trashed: MediaItem? = null,
     /** Just removed from History: offer Undo. */
     val removedRecord: FixRecord? = null,
-    /** After a Rescan that found new items: how many, and a counter so each one shows once. */
-    val newFound: Int = 0,
+    /**
+     * Items a Rescan added, or that an alert was about. They get a green highlight, and an
+     * "X new" pill points up to them until they've been on screen.
+     */
+    val newUris: Set<String> = emptySet(),
+    /** Bumped each time [newUris] is set, so the screen reacts once per scan. */
     val newFoundEvent: Int = 0,
+    /** How many were new, for the pill. [newUris] shrinks as they're seen. */
+    val newCount: Int = 0,
+    /** The topmost new item; the pill stays until this one has been on screen. */
+    val newTop: String? = null,
+    /** The "X new" pill is showing. */
+    val newPill: Boolean = false,
     /** Fixed files that are no longer in the gallery: uri -> true if in the trash, false if deleted. */
     val gone: Map<String, Boolean> = emptyMap(),
     val lastCheck: Long = 0L,
@@ -58,9 +68,46 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Opened from the alert: refresh the list and show the Found tab. Nothing is fixed until you tap Fix. */
     fun openedFromAlert() {
-        Notifier.cancel(ctx)
+        alerted = Watcher.unseen(ctx) // before onResume marks them seen
+        alertPending = true
         _state.update { it.copy(showFound = it.showFound + 1) }
+        // Before the first scan the app's own start-up scan picks up alertPending.
         if (_state.value.scannedOnce) scan()
+    }
+
+    /** Opened from an alert: mark the items it was about once the scan finishes. */
+    private var alertPending = false
+    private var alerted = emptySet<String>()
+
+    /** The app is on screen: the alert's GIFs are now in the list. */
+    fun appResumed() = Watcher.seenAll(ctx)
+    private var pillShownAt = 0L
+
+    /** The list is scrolled away from the new items: point up to them. */
+    fun showNewPill() {
+        val s = _state.value
+        if (s.newTop != null && s.newTop in s.newUris && !s.newPill) {
+            pillShownAt = System.currentTimeMillis()
+            _state.update { it.copy(newPill = true) }
+        }
+    }
+
+    fun hideNewPill() = _state.update { it.copy(newPill = false) }
+
+    /** These items have been fully on screen: stop highlighting them. */
+    fun newSeen(keys: Set<String>) {
+        val s = _state.value
+        val hit = keys intersect s.newUris
+        if (hit.isEmpty()) return
+        _state.update { it.copy(newUris = it.newUris - hit) }
+        if (s.newPill && s.newTop in hit) {
+            val event = s.newFoundEvent
+            viewModelScope.launch {
+                // Leave the pill up long enough to read, even if the items were already in view.
+                delay((2500 - (System.currentTimeMillis() - pillShownAt)).coerceAtLeast(0))
+                if (_state.value.newFoundEvent == event) hideNewPill()
+            }
+        }
     }
 
     /** Looks up which fixed files were deleted since, so the Fixed tab can say so. */
@@ -77,11 +124,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Rescan button: same scan, but tells you how many new items it added to the list. */
-    fun rescan() = scan(announceNew = true)
+    fun rescan() = scan(rescan = true)
 
-    fun scan(announceNew: Boolean = false) {
+    fun scan(rescan: Boolean = false) {
         if (_state.value.scanning) return
-        val before = _state.value.toFix.map { it.uri }.toSet()
+        val hadList = _state.value.scannedOnce
+        val before = _state.value.toFix.map { it.uri.toString() }.toSet()
         viewModelScope.launch {
             _state.update { it.copy(scanning = true, slowScan = false, checked = 0, total = 0) }
             val started = System.currentTimeMillis()
@@ -97,13 +145,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // A cached scan takes milliseconds; stay on "Scanning" long enough to read and see the bar fill.
             delay(800 - (System.currentTimeMillis() - started))
             slow.cancel()
-            val added = if (announceNew) found.count { it.uri !in before } else 0
+            val fromAlert = alertPending
+            alertPending = false
+            val newUris = if (!rescan && !fromAlert) emptySet() else found.map { it.uri.toString() }.filter { u ->
+                // Not in the list before this scan; when the app was just opened by the alert,
+                // there was no list yet, so use the files the alert was about.
+                if (hadList) u !in before else u in alerted
+            }.toSet()
             _state.update {
-                it.copy(
+                if (newUris.isEmpty()) it.copy(scanning = false, slowScan = false, scannedOnce = true, toFix = found)
+                else it.copy(
                     scanning = false, slowScan = false, scannedOnce = true, toFix = found,
-                    newFound = added, newFoundEvent = if (added > 0) it.newFoundEvent + 1 else it.newFoundEvent,
+                    newUris = newUris, newFoundEvent = it.newFoundEvent + 1, newCount = newUris.size,
+                    newTop = found.first { f -> f.uri.toString() in newUris }.uri.toString(),
+                    // Rescan always says how many it found; for an alert the list decides (see showNewPill).
+                    newPill = rescan,
                 )
             }
+            if (rescan && newUris.isNotEmpty()) pillShownAt = System.currentTimeMillis()
         }
     }
 

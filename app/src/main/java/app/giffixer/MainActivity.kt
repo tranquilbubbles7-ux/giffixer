@@ -113,6 +113,11 @@ import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.SnackbarData
 import androidx.compose.material3.ButtonDefaults
 import kotlinx.coroutines.delay
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -194,7 +199,7 @@ fun GifFixerScreen(vm: MainViewModel) {
     var hasAccess by remember { mutableStateOf(hasReadAccess(ctx)) }
     val pager = rememberPagerState(pageCount = { 2 })
     val scope = rememberCoroutineScope()
-    LaunchedEffect(state.showFound) { if (state.showFound > 0) pager.scrollToPage(0) }
+    LaunchedEffect(state.showFound) { if (state.showFound > 0) { showHistory = false; pager.scrollToPage(0) } }
 
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -267,6 +272,7 @@ fun GifFixerScreen(vm: MainViewModel) {
         hasAccess = hasReadAccess(ctx)
         canManageMedia = MediaAccess.canManage(ctx)
         vm.checkForUpdate() // each time the app comes to the foreground, at most once a minute
+        vm.appResumed()
         vm.refreshGone() // files may have been deleted in the gallery meanwhile
         vm.refreshLastCheck()
     }
@@ -354,7 +360,7 @@ fun GifFixerScreen(vm: MainViewModel) {
                 }
                 // Swipe left/right between the tabs.
                 HorizontalPager(pager, Modifier.weight(1f).fillMaxWidth(), verticalAlignment = Alignment.Top) { page ->
-                    if (page == 0) ToFixList(state, onOpen = { openMedia(ctx, it) }, onFix = { askToFix(listOf(it)) }, onTrash = vm::requestTrash)
+                    if (page == 0) ToFixList(state, vm, onOpen = { openMedia(ctx, it) }, onFix = { askToFix(listOf(it)) }, onTrash = vm::requestTrash)
                     else FixedList(state.fixedTab, state.gone, onOpen = { openMedia(ctx, Uri.parse(it)) }, onClear = vm::clearFixedTab)
                 }
             }
@@ -390,8 +396,8 @@ fun GifFixerScreen(vm: MainViewModel) {
     }
 
     // Short notices ("Moved to trash", "Fixed 1 GIF") as a small floating pill, above the Fix all bar.
-    val fixBarShown = !showHistory && hasAccess && pager.currentPage == 0 && state.toFix.isNotEmpty()
-    Box(Modifier.fillMaxSize().navigationBarsPadding().padding(bottom = if (fixBarShown) 70.dp else 16.dp)) {
+    // Always just above where the Fix all bar sits, on every screen, so it never moves or covers it.
+    Box(Modifier.fillMaxSize().navigationBarsPadding().padding(bottom = 70.dp)) {
         SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter)) { CompactNotice(it) }
     }
 }
@@ -523,6 +529,14 @@ private fun ScanHeader(state: UiState, onScan: () -> Unit) {
     }
 }
 
+/** Keys of list items that are completely on screen. */
+private fun fullyVisibleKeys(list: LazyListState): Set<String> {
+    val info = list.layoutInfo
+    return info.visibleItemsInfo
+        .filter { it.offset >= info.viewportStartOffset && it.offset + it.size <= info.viewportEndOffset }
+        .mapNotNull { it.key as? String }.toSet()
+}
+
 /** Small rounded floating notice with an optional action (e.g. Undo). */
 @Composable
 private fun CompactNotice(data: SnackbarData) {
@@ -532,18 +546,19 @@ private fun CompactNotice(data: SnackbarData) {
         contentColor = MaterialTheme.colorScheme.inverseOnSurface,
         shadowElevation = 4.dp,
     ) {
-        Row(
-            Modifier.padding(start = 16.dp, end = if (data.visuals.actionLabel != null) 4.dp else 16.dp)
-                .heightIn(min = 36.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(data.visuals.message, style = MaterialTheme.typography.bodyMedium)
+        Row(Modifier.height(32.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                data.visuals.message, style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(start = 14.dp, end = if (data.visuals.actionLabel != null) 4.dp else 14.dp),
+            )
             data.visuals.actionLabel?.let { label ->
-                TextButton(
-                    onClick = { data.performAction() },
-                    contentPadding = PaddingValues(horizontal = 12.dp),
-                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.inversePrimary),
-                ) { Text(label) }
+                Text(
+                    label,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.inversePrimary,
+                    modifier = Modifier.fillMaxHeight().clickable { data.performAction() }
+                        .padding(start = 8.dp, end = 14.dp).wrapContentHeight(),
+                )
             }
         }
     }
@@ -577,18 +592,21 @@ private fun WatchRow(enabled: Boolean, lastCheck: Long, onChange: (Boolean) -> U
 }
 
 @Composable
-private fun ToFixList(state: UiState, onOpen: (Uri) -> Unit, onFix: (MediaItem) -> Unit, onTrash: (MediaItem) -> Unit) {
+private fun ToFixList(state: UiState, vm: MainViewModel, onOpen: (Uri) -> Unit, onFix: (MediaItem) -> Unit, onTrash: (MediaItem) -> Unit) {
     val ctx = LocalContext.current
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
-    // After a Rescan that added items: a small pill at the top saying how many, for a few seconds.
-    var showNew by remember { mutableStateOf(false) }
+    // New items (from Rescan or an alert): green until they've been fully on screen, then it fades.
+    // The "X new" pill stays until the top new item has been seen.
+    val newUris = state.newUris
     LaunchedEffect(state.newFoundEvent) {
-        if (state.newFoundEvent == 0) return@LaunchedEffect
-        showNew = true
-        delay(4000)
-        showNew = false
+        if (state.newUris.isEmpty()) return@LaunchedEffect
+        withFrameNanos { } // let the list lay out the new items first
+        // From an alert: only point up if the new items are out of view.
+        if (state.newTop !in fullyVisibleKeys(list)) vm.showNewPill()
+        snapshotFlow { fullyVisibleKeys(list) }.collect { vm.newSeen(it) }
     }
+    val newColor = Color(0xFF2E9E4F)
     Box(Modifier.fillMaxSize()) {
     LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(vertical = 8.dp)) {
         if (state.toFix.isEmpty()) {
@@ -603,7 +621,12 @@ private fun ToFixList(state: UiState, onOpen: (Uri) -> Unit, onFix: (MediaItem) 
             }
         }
         items(state.toFix, key = { it.uri.toString() }) { item ->
+            val key = item.uri.toString()
+            val tint by animateFloatAsState(
+                if (key in newUris) 1f else 0f, tween(2500, delayMillis = 800), label = "new",
+            )
             MediaRow(
+                highlight = newColor.copy(alpha = 0.28f * tint),
                 model = item.uri,
                 title = item.name,
                 lines = listOf(
@@ -622,7 +645,7 @@ private fun ToFixList(state: UiState, onOpen: (Uri) -> Unit, onFix: (MediaItem) 
         }
     }
     AnimatedVisibility(
-        visible = showNew,
+        visible = state.newPill,
         enter = slideInVertically { -it } + fadeIn(),
         exit = slideOutVertically { -it } + fadeOut(),
         modifier = Modifier.align(Alignment.TopCenter).padding(top = 8.dp),
@@ -632,12 +655,12 @@ private fun ToFixList(state: UiState, onOpen: (Uri) -> Unit, onFix: (MediaItem) 
             color = MaterialTheme.colorScheme.primary,
             contentColor = MaterialTheme.colorScheme.onPrimary,
             shadowElevation = 4.dp,
-            onClick = { showNew = false; scope.launch { list.animateScrollToItem(0) } },
+            onClick = { vm.hideNewPill(); scope.launch { list.animateScrollToItem(0) } },
         ) {
-            Row(Modifier.padding(start = 10.dp, end = 14.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.padding(start = 8.dp, end = 12.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Filled.KeyboardArrowUp, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("${state.newFound} new", style = MaterialTheme.typography.labelLarge)
+                Text("${state.newCount} new", style = MaterialTheme.typography.labelMedium)
             }
         }
     }
@@ -713,11 +736,14 @@ private fun MediaRow(
     thumbnailOpens: Boolean = false,
     /** The file is gone: show a trash can instead of the picture, and don't open it. */
     missing: Boolean = false,
+    /** Row background (green for new items). */
+    highlight: Color = Color.Transparent,
 ) {
     var fitted by rememberSaveable { mutableStateOf(false) }
     var cutOff by remember { mutableStateOf(false) }
     Row(
         Modifier.fillMaxWidth()
+            .background(highlight)
             .then(if (thumbnailOpens) Modifier else Modifier.clickable(onClick = onClick))
             .padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,

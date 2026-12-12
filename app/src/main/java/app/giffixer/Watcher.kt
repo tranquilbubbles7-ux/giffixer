@@ -79,6 +79,18 @@ object Watcher {
     fun lastCheck(ctx: Context) = prefs(ctx).getLong("lastCheck", 0L)
     private fun notified(ctx: Context): Set<String> = prefs(ctx).getStringSet("notified", emptySet())!!
     private fun setNotified(ctx: Context, v: Set<String>) = prefs(ctx).edit().putStringSet("notified", v).apply()
+
+    /** Ones already seen in the app; the alert only counts the rest. */
+    private fun seenInApp(ctx: Context): Set<String> = prefs(ctx).getStringSet("seenInApp", emptySet())!!
+
+    /** GIFs the alert is about that haven't been seen in the app yet. */
+    fun unseen(ctx: Context): Set<String> = notified(ctx) - seenInApp(ctx)
+
+    /** The app was opened: clear the alert, and don't count these again. */
+    fun seenAll(ctx: Context) {
+        prefs(ctx).edit().putStringSet("seenInApp", notified(ctx)).apply()
+        Notifier.cancel(ctx)
+    }
     /** Recent files already looked at, so a later check doesn't read them again. */
     private fun checked(ctx: Context): Set<String> = prefs(ctx).getStringSet("checked", emptySet())!!
     private fun setChecked(ctx: Context, v: Set<String>) = prefs(ctx).edit().putStringSet("checked", v).apply()
@@ -110,7 +122,8 @@ object Watcher {
         val gifs = results.filterValues { it }.keys
         val fresh = gifs - notified(ctx)
         setNotified(ctx, gifs)
-        if (fresh.isNotEmpty()) Notifier.show(ctx, gifs.size)
+        prefs(ctx).edit().putStringSet("seenInApp", seenInApp(ctx) intersect gifs).apply()
+        if (fresh.isNotEmpty()) Notifier.show(ctx, (gifs - seenInApp(ctx)).size)
     }
 }
 
