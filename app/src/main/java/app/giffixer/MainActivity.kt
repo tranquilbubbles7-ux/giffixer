@@ -52,7 +52,6 @@ import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -103,6 +102,10 @@ import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.material3.SnackbarDuration
@@ -311,7 +314,9 @@ fun GifFixerScreen(vm: MainViewModel) {
         else vm.setWatch(on)
         scope.launch {
             snackbar.currentSnackbarData?.dismiss()
-            snackbar.showSnackbar(if (on) "Save alerts on: get notified when a GIF is saved as .jpg" else "Save alerts off")
+            snackbar.showSnackbar(
+                "Notifications when GIFs are saved as .jpg ${if (on) "enabled" else "disabled"}"
+            )
         }
     }
 
@@ -422,8 +427,28 @@ fun GifFixerScreen(vm: MainViewModel) {
 
     // Short notices ("Moved to trash", "Fixed 1 GIF") as a small floating pill, above the Fix all bar.
     // Always just above where the Fix all bar sits, on every screen, so it never moves or covers it.
-    Box(Modifier.fillMaxSize().navigationBarsPadding().padding(bottom = 70.dp)) {
-        SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter)) { CompactNotice(it) }
+    // A new notice replaces the current one by crossfading in the same spot (centered), instead of
+    // the default host's handoff, which shoves the old one aside.
+    val notice = snackbar.currentSnackbarData
+    LaunchedEffect(notice) {
+        if (notice == null) return@LaunchedEffect
+        delay(4000)
+        notice.dismiss()
+    }
+    Box(Modifier.fillMaxSize().navigationBarsPadding().padding(bottom = 70.dp), contentAlignment = Alignment.BottomCenter) {
+        AnimatedContent(
+            targetState = notice,
+            transitionSpec = {
+                (fadeIn(tween(200)) + scaleIn(tween(200), initialScale = 0.9f)) togetherWith
+                    fadeOut(tween(150)) using SizeTransform(clip = false)
+            },
+            contentAlignment = Alignment.BottomCenter,
+            label = "notice",
+        ) { data ->
+            Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp), contentAlignment = Alignment.BottomCenter) {
+                if (data != null) CompactNotice(data)
+            }
+        }
     }
 }
 
