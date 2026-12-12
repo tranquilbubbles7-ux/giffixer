@@ -27,6 +27,12 @@ data class UiState(
     val update: UpdateChecker.Update? = null,
     /** Bumped when opened from the alert, so the screen shows the Found tab. */
     val showFound: Int = 0,
+    /** The scan has run long enough that "Checking X of Y" is worth showing. */
+    val slowScan: Boolean = false,
+    /** Android's "Move to trash?" prompt to show (skipped when media management is on). */
+    val trashRequest: IntentSender? = null,
+    /** Just moved to the trash: offer Undo. */
+    val trashed: MediaItem? = null,
     /** Fixed files that are no longer in the gallery: uri -> true if in the trash, false if deleted. */
     val gone: Map<String, Boolean> = emptyMap(),
     val lastCheck: Long = 0L,
@@ -68,8 +74,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun scan() {
         if (_state.value.scanning) return
         viewModelScope.launch {
-            _state.update { it.copy(scanning = true, checked = 0, total = 0) }
+            _state.update { it.copy(scanning = true, slowScan = false, checked = 0, total = 0) }
             val started = System.currentTimeMillis()
+            val slow = launch {
+                delay(1000)
+                _state.update { if (it.scanning) it.copy(slowScan = true) else it }
+            }
             val found = withContext(Dispatchers.IO) {
                 runCatching {
                     GifScanner.scanAll(ctx) { c, t -> _state.update { it.copy(checked = c, total = t) } }
@@ -77,7 +87,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             // A cached scan takes milliseconds; stay on "Scanning" long enough to read and see the bar fill.
             delay(800 - (System.currentTimeMillis() - started))
-            _state.update { it.copy(scanning = false, scannedOnce = true, toFix = found) }
+            slow.cancel()
+            _state.update { it.copy(scanning = false, slowScan = false, scannedOnce = true, toFix = found) }
         }
     }
 
@@ -157,4 +168,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun dismissUpdate() = _state.update { it.copy(update = null) }
 
     fun messageShown() = _state.update { it.copy(message = null) }
+
+    private var trashing: MediaItem? = null
+    private var restoring = false
+
+    /** Moves a GIF you don't want to the trash (Android keeps it there for 30 days). */
+    fun requestTrash(item: MediaItem) = askTrash(item, restore = false)
+
+    fun undoTrash(item: MediaItem) = askTrash(item, restore = true)
+
+    private fun askTrash(item: MediaItem, restore: Boolean) {
+        if (trashing != null) return
+        trashing = item
+        restoring = restore
+        val req = MediaStore.createTrashRequest(ctx.contentResolver, listOf(item.uri), !restore)
+        _state.update { it.copy(trashRequest = req.intentSender) }
+    }
+
+    fun trashRequestLaunched() = _state.update { it.copy(trashRequest = null) }
+
+    fun onTrashResult(ok: Boolean) {
+        val item = trashing ?: return
+        trashing = null
+        if (!ok) return
+        _state.update { s ->
+            if (restoring) s.copy(toFix = (s.toFix + item).sortedByDescending { it.dateAdded })
+            else s.copy(toFix = s.toFix.filterNot { it.uri == item.uri }, trashed = item)
+        }
+    }
+
+    fun trashedShown() = _state.update { it.copy(trashed = null) }
 }

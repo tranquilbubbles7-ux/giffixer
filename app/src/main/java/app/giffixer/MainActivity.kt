@@ -97,6 +97,11 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarResult
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -192,6 +197,21 @@ fun GifFixerScreen(vm: MainViewModel) {
     val writeLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
     ) { vm.onWriteResult(it.resultCode == Activity.RESULT_OK) }
+    val trashLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { vm.onTrashResult(it.resultCode == Activity.RESULT_OK) }
+    LaunchedEffect(state.trashRequest) {
+        state.trashRequest?.let {
+            vm.trashRequestLaunched()
+            trashLauncher.launch(IntentSenderRequest.Builder(it).build())
+        }
+    }
+    LaunchedEffect(state.trashed) {
+        val item = state.trashed ?: return@LaunchedEffect
+        val r = snackbar.showSnackbar("Moved to trash", actionLabel = "Undo", duration = SnackbarDuration.Short)
+        vm.trashedShown() // only after the snackbar closes: clearing it restarts this effect
+        if (r == SnackbarResult.ActionPerformed) vm.undoTrash(item)
+    }
 
     // Android's "Allow GIF Fixer to modify…?" prompt can be skipped once media management is on.
     var canManageMedia by remember { mutableStateOf(MediaAccess.canManage(ctx)) }
@@ -316,7 +336,7 @@ fun GifFixerScreen(vm: MainViewModel) {
                 }
                 // Swipe left/right between the tabs.
                 HorizontalPager(pager, Modifier.weight(1f).fillMaxWidth(), verticalAlignment = Alignment.Top) { page ->
-                    if (page == 0) ToFixList(state, onOpen = { openMedia(ctx, it) }, onFix = { askToFix(listOf(it)) })
+                    if (page == 0) ToFixList(state, onOpen = { openMedia(ctx, it) }, onFix = { askToFix(listOf(it)) }, onTrash = vm::requestTrash)
                     else FixedList(state.fixedTab, state.gone, onOpen = { openMedia(ctx, Uri.parse(it)) }, onClear = vm::clearFixedTab)
                 }
             }
@@ -340,8 +360,13 @@ fun GifFixerScreen(vm: MainViewModel) {
         )
     }
 
-    if (showHistory) {
-        BackHandler { showHistory = false }
+    BackHandler(enabled = showHistory) { showHistory = false }
+    // History slides in from the right and back out, like opening a page.
+    AnimatedVisibility(
+        visible = showHistory,
+        enter = slideInHorizontally(tween(300)) { it },
+        exit = slideOutHorizontally(tween(250)) { it },
+    ) {
         HistoryScreen(state, onBack = { showHistory = false },
             onOpen = { openMedia(ctx, Uri.parse(it)) }, onClear = vm::clearHistory)
     }
@@ -446,6 +471,9 @@ private fun ScanHeader(state: UiState, onScan: () -> Unit) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 when {
+                    // Counts only when the scan is slow enough to read them (e.g. the first one).
+                    state.scanning && state.slowScan && state.total > 0 ->
+                        "Checking ${state.checked} of ${state.total} JPGs…"
                     state.scanning -> "Scanning…"
                     state.scannedOnce -> "${state.total} JPG${if (state.total == 1) "" else "s"} checked"
                     else -> "Not scanned yet"
@@ -497,7 +525,7 @@ private fun WatchRow(enabled: Boolean, lastCheck: Long, onChange: (Boolean) -> U
 }
 
 @Composable
-private fun ToFixList(state: UiState, onOpen: (Uri) -> Unit, onFix: (MediaItem) -> Unit) {
+private fun ToFixList(state: UiState, onOpen: (Uri) -> Unit, onFix: (MediaItem) -> Unit, onTrash: (MediaItem) -> Unit) {
     val ctx = LocalContext.current
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp)) {
         if (state.toFix.isEmpty()) {
@@ -521,6 +549,10 @@ private fun ToFixList(state: UiState, onOpen: (Uri) -> Unit, onFix: (MediaItem) 
                 ),
                 onClick = { onOpen(item.uri) },
                 trailing = {
+                    IconButton(onClick = { onTrash(item) }, enabled = !state.fixing) {
+                        Icon(Icons.Outlined.Delete, contentDescription = "Move to trash",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                     FilledTonalButton(onClick = { onFix(item) }, enabled = !state.fixing) { Text("Fix") }
                 },
             )
