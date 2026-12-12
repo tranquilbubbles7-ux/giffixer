@@ -102,6 +102,17 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarResult
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material3.SnackbarData
+import androidx.compose.material3.ButtonDefaults
+import kotlinx.coroutines.delay
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -206,6 +217,12 @@ fun GifFixerScreen(vm: MainViewModel) {
             trashLauncher.launch(IntentSenderRequest.Builder(it).build())
         }
     }
+    LaunchedEffect(state.removedRecord) {
+        val r = state.removedRecord ?: return@LaunchedEffect
+        val res = snackbar.showSnackbar("Removed from History", actionLabel = "Undo", duration = SnackbarDuration.Short)
+        vm.removedRecordShown()
+        if (res == SnackbarResult.ActionPerformed) vm.undoRemoveRecord(r)
+    }
     LaunchedEffect(state.trashed) {
         val item = state.trashed ?: return@LaunchedEffect
         val r = snackbar.showSnackbar("Moved to trash", actionLabel = "Undo", duration = SnackbarDuration.Short)
@@ -289,14 +306,15 @@ fun GifFixerScreen(vm: MainViewModel) {
                 IconButton(onClick = { showHistory = true }) { Icon(HistoryIcon, contentDescription = "History") }
             })
         },
-        snackbarHost = { SnackbarHost(snackbar) },
         bottomBar = {
             if (hasAccess && pager.currentPage == 0 && state.toFix.isNotEmpty()) {
                 Surface(tonalElevation = 3.dp) {
                     Button(
                         onClick = { askToFix(state.toFix) },
                         enabled = !state.fixing && !state.scanning,
-                        modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(16.dp),
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        modifier = Modifier.fillMaxWidth().navigationBarsPadding()
+                            .padding(horizontal = 16.dp, vertical = 8.dp).height(42.dp),
                     ) {
                         val n = state.toFix.size
                         Text(if (state.fixing) "Fixing…" else "Fix all $n GIF${if (n == 1) "" else "s"}")
@@ -322,7 +340,7 @@ fun GifFixerScreen(vm: MainViewModel) {
                     },
                 )
             } else {
-                ScanHeader(state, onScan = vm::scan)
+                ScanHeader(state, onScan = vm::rescan)
                 WatchRow(state.watchEnabled, state.lastCheck) { on ->
                     if (on && Build.VERSION.SDK_INT >= 33) notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                     else vm.setWatch(on)
@@ -368,14 +386,22 @@ fun GifFixerScreen(vm: MainViewModel) {
         exit = slideOutHorizontally(tween(250)) { it },
     ) {
         HistoryScreen(state, onBack = { showHistory = false },
-            onOpen = { openMedia(ctx, Uri.parse(it)) }, onClear = vm::clearHistory)
+            onOpen = { openMedia(ctx, Uri.parse(it)) }, onClear = vm::clearHistory, onRemove = vm::removeRecord)
+    }
+
+    // Short notices ("Moved to trash", "Fixed 1 GIF") as a small floating pill, above the Fix all bar.
+    val fixBarShown = !showHistory && hasAccess && pager.currentPage == 0 && state.toFix.isNotEmpty()
+    Box(Modifier.fillMaxSize().navigationBarsPadding().padding(bottom = if (fixBarShown) 70.dp else 16.dp)) {
+        SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter)) { CompactNotice(it) }
     }
 }
 
 /** Every file ever fixed. Clearing it asks first. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun HistoryScreen(state: UiState, onBack: () -> Unit, onOpen: (String) -> Unit, onClear: () -> Unit) {
+private fun HistoryScreen(
+    state: UiState, onBack: () -> Unit, onOpen: (String) -> Unit, onClear: () -> Unit, onRemove: (FixRecord) -> Unit,
+) {
     var confirm by remember { mutableStateOf(false) }
     Scaffold(
         topBar = {
@@ -391,7 +417,7 @@ private fun HistoryScreen(state: UiState, onBack: () -> Unit, onOpen: (String) -
         },
     ) { pad ->
         Box(Modifier.padding(pad)) {
-            FixedList(state.history, state.gone, onOpen = onOpen, onClear = null, emptyText = "No fixed files yet")
+            FixedList(state.history, state.gone, onOpen = onOpen, onClear = null, emptyText = "No fixed files yet", onRemove = onRemove)
         }
     }
     if (confirm) {
@@ -497,6 +523,32 @@ private fun ScanHeader(state: UiState, onScan: () -> Unit) {
     }
 }
 
+/** Small rounded floating notice with an optional action (e.g. Undo). */
+@Composable
+private fun CompactNotice(data: SnackbarData) {
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = MaterialTheme.colorScheme.inverseSurface,
+        contentColor = MaterialTheme.colorScheme.inverseOnSurface,
+        shadowElevation = 4.dp,
+    ) {
+        Row(
+            Modifier.padding(start = 16.dp, end = if (data.visuals.actionLabel != null) 4.dp else 16.dp)
+                .heightIn(min = 36.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(data.visuals.message, style = MaterialTheme.typography.bodyMedium)
+            data.visuals.actionLabel?.let { label ->
+                TextButton(
+                    onClick = { data.performAction() },
+                    contentPadding = PaddingValues(horizontal = 12.dp),
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.inversePrimary),
+                ) { Text(label) }
+            }
+        }
+    }
+}
+
 /** Strong red for "Deleted" and destructive buttons: the theme's error red is too pale. */
 @Composable
 private fun goneColor() = if (isSystemInDarkTheme()) Color(0xFFE5483F) else Color(0xFF9A0E0E)
@@ -527,7 +579,18 @@ private fun WatchRow(enabled: Boolean, lastCheck: Long, onChange: (Boolean) -> U
 @Composable
 private fun ToFixList(state: UiState, onOpen: (Uri) -> Unit, onFix: (MediaItem) -> Unit, onTrash: (MediaItem) -> Unit) {
     val ctx = LocalContext.current
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp)) {
+    val list = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    // After a Rescan that added items: a small pill at the top saying how many, for a few seconds.
+    var showNew by remember { mutableStateOf(false) }
+    LaunchedEffect(state.newFoundEvent) {
+        if (state.newFoundEvent == 0) return@LaunchedEffect
+        showNew = true
+        delay(4000)
+        showNew = false
+    }
+    Box(Modifier.fillMaxSize()) {
+    LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(vertical = 8.dp)) {
         if (state.toFix.isEmpty()) {
             item {
                 EmptyNote(
@@ -558,6 +621,27 @@ private fun ToFixList(state: UiState, onOpen: (Uri) -> Unit, onFix: (MediaItem) 
             )
         }
     }
+    AnimatedVisibility(
+        visible = showNew,
+        enter = slideInVertically { -it } + fadeIn(),
+        exit = slideOutVertically { -it } + fadeOut(),
+        modifier = Modifier.align(Alignment.TopCenter).padding(top = 8.dp),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(50),
+            color = MaterialTheme.colorScheme.primary,
+            contentColor = MaterialTheme.colorScheme.onPrimary,
+            shadowElevation = 4.dp,
+            onClick = { showNew = false; scope.launch { list.animateScrollToItem(0) } },
+        ) {
+            Row(Modifier.padding(start = 10.dp, end = 14.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.KeyboardArrowUp, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("${state.newFound} new", style = MaterialTheme.typography.labelLarge)
+            }
+        }
+    }
+    }
 }
 
 @Composable
@@ -567,6 +651,8 @@ private fun FixedList(
     onOpen: (String) -> Unit,
     onClear: (() -> Unit)?,
     emptyText: String = "Files you fix will be listed here.",
+    /** History only: an X on each row removes that entry from the list. */
+    onRemove: ((FixRecord) -> Unit)? = null,
 ) {
     val ctx = LocalContext.current
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp)) {
@@ -601,6 +687,14 @@ private fun FixedList(
                 onClick = { onOpen(r.uri) },
                 thumbnailOpens = true,
                 missing = trashed != null,
+                trailing = onRemove?.let { remove ->
+                    {
+                        IconButton(onClick = { remove(r) }) {
+                            Icon(Icons.Filled.Close, contentDescription = "Remove from History",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                },
             )
         }
     }

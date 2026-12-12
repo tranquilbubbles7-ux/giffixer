@@ -33,6 +33,11 @@ data class UiState(
     val trashRequest: IntentSender? = null,
     /** Just moved to the trash: offer Undo. */
     val trashed: MediaItem? = null,
+    /** Just removed from History: offer Undo. */
+    val removedRecord: FixRecord? = null,
+    /** After a Rescan that found new items: how many, and a counter so each one shows once. */
+    val newFound: Int = 0,
+    val newFoundEvent: Int = 0,
     /** Fixed files that are no longer in the gallery: uri -> true if in the trash, false if deleted. */
     val gone: Map<String, Boolean> = emptyMap(),
     val lastCheck: Long = 0L,
@@ -71,8 +76,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun scan() {
+    /** Rescan button: same scan, but tells you how many new items it added to the list. */
+    fun rescan() = scan(announceNew = true)
+
+    fun scan(announceNew: Boolean = false) {
         if (_state.value.scanning) return
+        val before = _state.value.toFix.map { it.uri }.toSet()
         viewModelScope.launch {
             _state.update { it.copy(scanning = true, slowScan = false, checked = 0, total = 0) }
             val started = System.currentTimeMillis()
@@ -88,7 +97,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // A cached scan takes milliseconds; stay on "Scanning" long enough to read and see the bar fill.
             delay(800 - (System.currentTimeMillis() - started))
             slow.cancel()
-            _state.update { it.copy(scanning = false, slowScan = false, scannedOnce = true, toFix = found) }
+            val added = if (announceNew) found.count { it.uri !in before } else 0
+            _state.update {
+                it.copy(
+                    scanning = false, slowScan = false, scannedOnce = true, toFix = found,
+                    newFound = added, newFoundEvent = if (added > 0) it.newFoundEvent + 1 else it.newFoundEvent,
+                )
+            }
         }
     }
 
@@ -198,4 +213,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun trashedShown() = _state.update { it.copy(trashed = null) }
+
+    private var removedAt = -1
+
+    /** Removes one entry from History (the file isn't touched). */
+    fun removeRecord(r: FixRecord) {
+        removedAt = History.remove(ctx, r)
+        if (removedAt < 0) return
+        _state.update { it.copy(history = History.load(ctx), removedRecord = r) }
+    }
+
+    fun undoRemoveRecord(r: FixRecord) {
+        History.insert(ctx, removedAt, r)
+        _state.update { it.copy(history = History.load(ctx)) }
+    }
+
+    fun removedRecordShown() = _state.update { it.copy(removedRecord = null) }
 }

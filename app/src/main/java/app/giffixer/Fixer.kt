@@ -99,6 +99,27 @@ object History {
         file(ctx).writeText(JSONArray(all.map { it.toJson() }).toString())
     }
 
+    /** Removes one entry; returns where it was, for Undo. */
+    @Synchronized
+    fun remove(ctx: Context, record: FixRecord): Int {
+        val all = load(ctx).toMutableList()
+        val i = all.indexOfFirst { it.uri == record.uri && it.fixedAt == record.fixedAt }
+        if (i < 0) return -1
+        all.removeAt(i)
+        save(ctx, all)
+        return i
+    }
+
+    @Synchronized
+    fun insert(ctx: Context, index: Int, record: FixRecord) {
+        val all = load(ctx).toMutableList()
+        all.add(index.coerceIn(0, all.size), record)
+        save(ctx, all)
+    }
+
+    private fun save(ctx: Context, all: List<FixRecord>) =
+        file(ctx).writeText(JSONArray(all.map { it.toJson() }).toString())
+
     @Synchronized
     fun clear(ctx: Context) {
         file(ctx).delete()
