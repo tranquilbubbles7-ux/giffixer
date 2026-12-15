@@ -12,6 +12,14 @@ Twitter GIFs (index rewritten by `Mp4Fix.kt`). See README.md for how it works.
 - **Stay in this folder:** don't run checks on or read files outside the project folder without
   asking first. (The Gradle build itself using the Android SDK and signing key is fine.)
 
+## App text
+
+- Short and plain, the way a person would say it: one sentence where one will do.
+- Say what the app does, not reassurances or filler ("Nothing leaves your phone", "Don't worry").
+- Labels are a word or two ("Broken GIF", not "Video won't play").
+- Call the files what the user thinks they are: Twitter's MP4s are GIFs to the user.
+- Avoid technical terms (muxer, timescale, MediaStore) in anything the user sees.
+
 ## Notes
 
 - `example/` holds test media from the phone. It is git-ignored and must never be committed

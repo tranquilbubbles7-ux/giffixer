@@ -15,7 +15,7 @@ enum class Kind(val label: String) {
     /** A GIF saved with a .jpg name (e.g. by the Reddit app). Fixed by renaming. */
     GIF_AS_JPG("GIF saved as .jpg"),
     /** An MP4 with uneven frame lengths (e.g. a Twitter GIF) that the gallery shows as 0:00. */
-    BROKEN_VIDEO("Video won't play"),
+    BROKEN_VIDEO("Broken GIF"),
 }
 
 /** One row from Android's media database. */

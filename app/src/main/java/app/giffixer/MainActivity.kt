@@ -346,7 +346,7 @@ fun GifFixerScreen(vm: MainViewModel) {
         else vm.setWatch(on)
         scope.launch {
             snackbar.currentSnackbarData?.dismiss()
-            snackbar.showSnackbar(if (on) "Notifications when saved files need fixing enabled" else "Save alerts off")
+            snackbar.showSnackbar(if (on) "Save alerts on" else "Save alerts off")
         }
     }
 
@@ -572,9 +572,9 @@ private fun AccessCard(onAllow: () -> Unit, onSettings: () -> Unit) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Photo and video access needed", style = MaterialTheme.typography.titleMedium)
             Text(
-                "GIF Fixer looks at your photos and videos to find GIFs saved as JPGs and saved " +
-                    "videos that won't play, like Twitter GIFs. " +
-                    "Choose \"Allow all\" when asked. Nothing leaves your phone."
+                "GIF Fixer checks your photos and videos to find broken GIFs saved as JPGs or MP4s " +
+                    "and turns them back into GIFs without changing their place in your gallery. " +
+                    "Choose \"Allow all\"."
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = onAllow) { Text("Allow access") }

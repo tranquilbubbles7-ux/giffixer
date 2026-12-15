@@ -189,8 +189,7 @@ object Notifier {
         )
         val title = when {
             videos == 0 -> if (gifs == 1) "GIF saved as .jpg" else "$gifs GIFs saved as .jpg"
-            gifs == 0 -> if (videos == 1) "Saved video won't play" else "$videos saved videos won't play"
-            else -> "${gifs + videos} saved files need fixing"
+            else -> if (gifs + videos == 1) "Broken GIF saved" else "${gifs + videos} broken GIFs saved"
         }
         val n = NotificationCompat.Builder(ctx, CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_gif)

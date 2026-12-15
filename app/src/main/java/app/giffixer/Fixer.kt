@@ -70,17 +70,17 @@ object Fixer {
         var after: MediaItem? = null
         var newSize = item.size
         try {
-            require(item.size in 1..200L * 1024 * 1024) { "Too large for a GIF" }
+            require(item.size in 1..200L * 1024 * 1024) { "File is too large" }
             val original = resolver.openInputStream(item.uri)?.use { it.readBytes() }
                 ?: error("Couldn't read the file")
             // The creation time inside the file becomes its date taken, so it keeps its gallery spot.
             val fixed = Mp4Fix.retime(original, dateMillis = item.galleryDateMillis)
-                ?: error("This video's layout isn't one GIF Fixer can repair")
-            check(Mp4Fix.findMoov(fixed)?.let { Mp4Fix.analyzeMoov(it).fixable } == false) { "Repair didn't take" }
+                ?: error("Unsupported video format")
+            check(Mp4Fix.findMoov(fixed)?.let { Mp4Fix.analyzeMoov(it).fixable } == false) { "Repair failed" }
             val tmp = File(ctx.cacheDir, "check-${item.id}.mp4")
             try {
                 tmp.writeBytes(fixed)
-                check(readableDurationMs(tmp) > 0) { "Android can't read the repaired copy either" }
+                check(readableDurationMs(tmp) > 0) { "Still unreadable after repair" }
             } finally {
                 tmp.delete()
             }
@@ -93,7 +93,7 @@ object Fixer {
             newSize = fixed.size.toLong()
             rescan(ctx, item.uri)
             after = GifScanner.queryOne(resolver, item.uri)
-            if ((after?.durationMs ?: 0) <= 0) problem = "Repaired, but the gallery still lists it as 0:00"
+            if ((after?.durationMs ?: 0) <= 0) problem = "Gallery still shows 0:00"
         } catch (e: Exception) {
             problem = e.message ?: e.javaClass.simpleName
         }

@@ -17,15 +17,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** "GIF"/"GIFs", "video"/"videos", or "file"/"files" for a mix. */
-fun noun(kinds: Collection<Kind>, count: Int = kinds.size): String {
-    val word = when {
-        kinds.isNotEmpty() && kinds.all { it == Kind.GIF_AS_JPG } -> "GIF"
-        kinds.isNotEmpty() && kinds.all { it == Kind.BROKEN_VIDEO } -> "video"
-        else -> "file"
-    }
-    return if (count == 1) word else word + "s"
-}
+/** Every file GIF Fixer fixes is a GIF, whatever was wrong with it. */
+fun noun(kinds: Collection<Kind>, count: Int = kinds.size): String = if (count == 1) "GIF" else "GIFs"
 
 data class UiState(
     val scanning: Boolean = false,
