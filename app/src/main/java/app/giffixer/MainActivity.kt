@@ -55,6 +55,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
@@ -116,7 +117,6 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.SnackbarData
@@ -240,7 +240,7 @@ fun GifFixerScreen(vm: MainViewModel) {
     val snackbar = remember { SnackbarHostState() }
     var showHistory by rememberSaveable { mutableStateOf(false) }
     var hasAccess by remember { mutableStateOf(hasReadAccess(ctx)) }
-    val pager = rememberPagerState(pageCount = { 2 })
+    val pager = rememberPagerState(pageCount = { 3 })
     val scope = rememberCoroutineScope()
     LaunchedEffect(state.showFound) { if (state.showFound > 0) { showHistory = false; pager.scrollToPage(0) } }
 
@@ -301,14 +301,20 @@ fun GifFixerScreen(vm: MainViewModel) {
         }
     }
     /** Offers "stop asking" once, before the first fix; then fixes. */
-    fun askToFix(items: List<MediaItem>) {
+    fun askToFix(items: List<MediaItem>, saveAs: SaveAs? = null) {
         if (MediaAccess.canOffer && !MediaAccess.canManage(ctx) && !MediaAccess.wasOffered(ctx)) {
             MediaAccess.setOffered(ctx)
-            afterManageMedia = { vm.requestFix(items) }
+            afterManageMedia = { vm.requestFix(items, saveAs) }
             offerManageMedia = true
         } else {
-            vm.requestFix(items)
+            vm.requestFix(items, saveAs)
         }
+    }
+    // Fix all with "Choose each time": one "Save as" choice for the broken Twitter GIFs in the batch.
+    var chooseForAll by remember { mutableStateOf<List<MediaItem>?>(null) }
+    fun fixAll(items: List<MediaItem>) {
+        if (state.twitterFormat == TwitterFormat.ASK && items.any { it.isVideo }) chooseForAll = items
+        else askToFix(items)
     }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
@@ -367,11 +373,6 @@ fun GifFixerScreen(vm: MainViewModel) {
                     IconButton(onClick = vm::rescan, enabled = !state.scanning && !state.fixing) {
                         Icon(Icons.Filled.Refresh, contentDescription = "Rescan")
                     }
-                    IconButton(onClick = { setAlerts(!state.watchEnabled) }) {
-                        if (state.watchEnabled) Icon(Icons.Filled.Notifications, contentDescription = "Turn off save alerts",
-                            tint = MaterialTheme.colorScheme.primary)
-                        else Icon(BellOffIcon, contentDescription = "Turn on save alerts")
-                    }
                 }
                 IconButton(onClick = { showHistory = true }) { Icon(HistoryIcon, contentDescription = "History") }
             })
@@ -380,7 +381,7 @@ fun GifFixerScreen(vm: MainViewModel) {
             if (hasAccess && pager.currentPage == 0 && state.toFix.isNotEmpty()) {
                 Surface(tonalElevation = 3.dp) {
                     Button(
-                        onClick = { askToFix(state.toFix) },
+                        onClick = { fixAll(state.toFix) },
                         enabled = !state.fixing && !state.scanning,
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         modifier = Modifier.fillMaxWidth().navigationBarsPadding()
@@ -417,11 +418,18 @@ fun GifFixerScreen(vm: MainViewModel) {
                         text = { Text("Found (${state.toFix.size})") })
                     Tab(selected = pager.currentPage == 1, onClick = { scope.launch { pager.animateScrollToPage(1) } },
                         text = { Text("Fixed (${state.fixedTab.count { it.ok }})") })
+                    Tab(selected = pager.currentPage == 2, onClick = { scope.launch { pager.animateScrollToPage(2) } },
+                        text = { Text("Settings") })
                 }
                 // Swipe left/right between the tabs.
                 HorizontalPager(pager, Modifier.weight(1f).fillMaxWidth(), verticalAlignment = Alignment.Top) { page ->
-                    if (page == 0) ToFixList(state, vm, onOpen = { openMedia(ctx, it.uri, it.isVideo) }, onFix = { askToFix(listOf(it)) }, onTrash = vm::requestTrash)
-                    else FixedList(state.fixedTab, state.gone, onOpen = { openMedia(ctx, Uri.parse(it.uri), it.isVideo) }, onClear = vm::clearFixedTab, since = state.fixedSince)
+                    when (page) {
+                        0 -> ToFixList(state, vm, onOpen = { openMedia(ctx, it.uri, it.isVideo) },
+                            onFix = { item, saveAs -> askToFix(listOf(item), saveAs) }, onTrash = vm::requestTrash)
+                        1 -> FixedList(state.fixedTab, state.gone, onOpen = { openMedia(ctx, Uri.parse(it.uri), it.isVideoFile) },
+                            onClear = vm::clearFixedTab, since = state.fixedSince)
+                        else -> SettingsPage(state, onAlerts = ::setAlerts, onFormat = vm::setTwitterFormat)
+                    }
                 }
             }
         }
@@ -444,6 +452,20 @@ fun GifFixerScreen(vm: MainViewModel) {
         )
     }
 
+    chooseForAll?.let { items ->
+        AlertDialog(
+            onDismissRequest = { chooseForAll = null },
+            title = { Text("Save Twitter GIFs as:") },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { chooseForAll = null; askToFix(items, SaveAs.MP4) }) { Text("MP4") }
+                    Button(onClick = { chooseForAll = null; askToFix(items, SaveAs.GIF) }) { Text("GIF") }
+                }
+            },
+            dismissButton = { TextButton(onClick = { chooseForAll = null }) { Text("Cancel") } },
+        )
+    }
+
     BackHandler(enabled = showHistory) { showHistory = false }
     // History slides in from the right and back out, like opening a page.
     AnimatedVisibility(
@@ -452,7 +474,7 @@ fun GifFixerScreen(vm: MainViewModel) {
         exit = slideOutHorizontally(tween(250)) { it },
     ) {
         HistoryScreen(state, onBack = { showHistory = false },
-            onOpen = { openMedia(ctx, Uri.parse(it.uri), it.isVideo) }, onClear = vm::clearHistory, onRemove = vm::removeRecord)
+            onOpen = { openMedia(ctx, Uri.parse(it.uri), it.isVideoFile) }, onClear = vm::clearHistory, onRemove = vm::removeRecord)
     }
 
     // Short notices ("Moved to trash", "Fixed 1 GIF") as a small floating pill, above the Fix all bar.
@@ -519,20 +541,6 @@ private fun HistoryScreen(
             dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
         )
     }
-}
-
-/** Material "notifications_off" icon (bell with a slash), for alerts turned off. */
-private val BellOffIcon: ImageVector by lazy {
-    ImageVector.Builder("BellOff", 24.dp, 24.dp, 24f, 24f).addPath(
-        addPathNodes(
-            "M20,18.69L7.84,6.14 5.27,3.49 4,4.76l2.8,2.8v0.01c-0.52,0.99 -0.8,2.16 -0.8,3.42v5l-2,2v1h13.73l2,2" +
-                "L21,19.72l-1,-1.03zM12,22c1.11,0 2,-0.89 2,-2h-4c0,1.11 0.89,2 2,2zM18,14.68L18,11c0,-3.08 " +
-                "-1.64,-5.64 -4.5,-6.32L13.5,4c0,-0.83 -0.67,-1.5 -1.5,-1.5s-1.5,0.67 -1.5,1.5v0.68c-0.15,0.03 " +
-                "-0.29,0.08 -0.42,0.12 -0.1,0.03 -0.2,0.07 -0.3,0.11h-0.01c-0.01,0 -0.01,0 -0.02,0.01 -0.23,0.09 " +
-                "-0.46,0.2 -0.68,0.31 0,0 -0.01,0 -0.01,0.01L18,14.68z"
-        ),
-        fill = SolidColor(Color.Black),
-    ).build()
 }
 
 /** Material "history" icon (clock with a counter-clockwise arrow). */
@@ -606,14 +614,9 @@ private fun StatusHeader(state: UiState) {
         }
         else -> "Not scanned yet"
     }
-    val alerts = when {
-        !state.watchEnabled -> "Save alerts off"
-        state.lastCheck > 0 -> "Save alerts on, last scan ${lastCheckFmt(state.lastCheck)}"
-        else -> "Save alerts on"
-    }
     Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp)) {
         Text(
-            "$scan · $alerts",
+            scan,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
@@ -712,7 +715,13 @@ private fun lastCheckFmt(ms: Long): String =
     else dateTimeFmt.format(Date(ms))
 
 @Composable
-private fun ToFixList(state: UiState, vm: MainViewModel, onOpen: (MediaItem) -> Unit, onFix: (MediaItem) -> Unit, onTrash: (MediaItem) -> Unit) {
+private fun ToFixList(
+    state: UiState, vm: MainViewModel, onOpen: (MediaItem) -> Unit,
+    /** saveAs: chosen on the row ("Choose each time"), or null to use the setting. */
+    onFix: (MediaItem, SaveAs?) -> Unit, onTrash: (MediaItem) -> Unit,
+) {
+    // "Choose each time": the row whose Fix button was tapped shows "Save as: GIF / MP4".
+    var choosing by rememberSaveable { mutableStateOf<String?>(null) }
     val ctx = LocalContext.current
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -765,8 +774,20 @@ private fun ToFixList(state: UiState, vm: MainViewModel, onOpen: (MediaItem) -> 
                         Icon(Icons.Outlined.Delete, contentDescription = "Move to trash",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    FilledTonalButton(onClick = { onFix(item) }, enabled = !state.fixing) { Text("Fix") }
+                    FilledTonalButton(
+                        onClick = {
+                            if (item.isVideo && state.twitterFormat == TwitterFormat.ASK) {
+                                choosing = if (choosing == key) null else key
+                            } else onFix(item, null)
+                        },
+                        enabled = !state.fixing,
+                    ) { Text("Fix") }
                 },
+                below = if (choosing == key) {
+                    {
+                        SaveAsChoice(enabled = !state.fixing) { choosing = null; onFix(item, it) }
+                    }
+                } else null,
             )
         }
     }
@@ -838,6 +859,7 @@ private fun FixedList(
                 !r.ok -> "Couldn't fix: ${r.error}" to MaterialTheme.colorScheme.error
                 !r.datesKept -> "${if (r.isVideo) "Fixed" else "Renamed"}, but Android changed its date" to
                     MaterialTheme.colorScheme.tertiary
+                r.note != null -> r.note to MaterialTheme.colorScheme.tertiary
                 else -> null to Color.Unspecified
             }
             MediaRow(
@@ -849,7 +871,7 @@ private fun FixedList(
                 lines = listOf(
                     r.folderLabel,
                     "${Formatter.formatShortFileSize(ctx, r.size)} · ${dateFmt.format(Date(r.galleryDate))}",
-                    "Fixed ${dateTimeFmt.format(Date(r.fixedAt))}",
+                    "${r.savedAsLabel?.let { "Saved as $it" } ?: "Fixed"} ${dateTimeFmt.format(Date(r.fixedAt))}",
                 ),
                 statusLine = status,
                 statusColor = color,
@@ -888,6 +910,8 @@ private fun MediaRow(
     missing: Boolean = false,
     /** Row background (green for new items). */
     highlight: Color = Color.Transparent,
+    /** Shown under the row, right-aligned (e.g. the "Save as" choice). */
+    below: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     var fitted by rememberSaveable { mutableStateOf(false) }
@@ -953,7 +977,75 @@ private fun MediaRow(
         }
         trailing?.invoke()
     }
+    if (below != null) {
+        Box(Modifier.fillMaxWidth().background(highlight).padding(end = 16.dp, bottom = 8.dp), contentAlignment = Alignment.CenterEnd) {
+            below()
+        }
+    }
     HorizontalDivider(Modifier.padding(start = 92.dp))
+    }
+}
+
+/** "Save as:" with a GIF and an MP4 button, under a row whose Fix was tapped. */
+@Composable
+private fun SaveAsChoice(enabled: Boolean, onPick: (SaveAs) -> Unit) {
+    Column(horizontalAlignment = Alignment.End) {
+        Text("Save as:", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { onPick(SaveAs.GIF) }, enabled = enabled) { Text("GIF") }
+            OutlinedButton(onClick = { onPick(SaveAs.MP4) }, enabled = enabled) { Text("MP4") }
+        }
+    }
+}
+
+@Composable
+private fun SettingsPage(state: UiState, onAlerts: (Boolean) -> Unit, onFormat: (TwitterFormat) -> Unit) {
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp)) {
+        item {
+            Row(
+                Modifier.fillMaxWidth().clickable { onAlerts(!state.watchEnabled) }
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Save alerts", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        if (state.watchEnabled && state.lastCheck > 0) "Notify when a broken GIF is saved. Last checked ${lastCheckFmt(state.lastCheck)}"
+                        else "Notify when a broken GIF is saved",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Switch(checked = state.watchEnabled, onCheckedChange = onAlerts)
+            }
+            HorizontalDivider()
+        }
+        item {
+            Text(
+                "Save Twitter GIFs as",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 4.dp),
+            )
+        }
+        val options = listOf(
+            Triple(TwitterFormat.GIF, "GIF", "Loops in the gallery. Larger file."),
+            Triple(TwitterFormat.MP4, "MP4", "Smaller file. Plays as a video."),
+            Triple(TwitterFormat.ASK, "Choose each time", "Pick GIF or MP4 when you tap Fix."),
+        )
+        items(options, key = { it.first.name }) { (format, title, detail) ->
+            Row(
+                Modifier.fillMaxWidth().clickable { onFormat(format) }.padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RadioButton(selected = state.twitterFormat == format, onClick = { onFormat(format) })
+                Column(Modifier.padding(start = 4.dp)) {
+                    Text(title, style = MaterialTheme.typography.bodyLarge)
+                    Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
     }
 }
 

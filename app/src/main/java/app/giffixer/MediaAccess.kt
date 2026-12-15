@@ -17,3 +17,15 @@ object MediaAccess {
     fun wasOffered(ctx: Context) = prefs(ctx).getBoolean("manage_media_offered", false)
     fun setOffered(ctx: Context) = prefs(ctx).edit().putBoolean("manage_media_offered", true).apply()
 }
+
+/** How broken Twitter GIFs are saved. */
+enum class TwitterFormat { GIF, MP4, ASK }
+
+object Settings {
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences("ui", Context.MODE_PRIVATE)
+
+    fun twitterFormat(ctx: Context): TwitterFormat =
+        runCatching { TwitterFormat.valueOf(prefs(ctx).getString("twitterFormat", null)!!) }.getOrDefault(TwitterFormat.GIF)
+
+    fun setTwitterFormat(ctx: Context, f: TwitterFormat) = prefs(ctx).edit().putString("twitterFormat", f.name).apply()
+}

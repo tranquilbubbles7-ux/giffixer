@@ -19,6 +19,31 @@ class Mp4FixTest {
     private val sample = File(dir, "2124859371993620533.mp4")
     private val confirmed = File(dir, "variants/v3_retime30.mp4")
 
+    /** Even frames but Twitter's 1/100 s clock: also broken on the phone. */
+    private val evenSample = File(dir, "pikachu_cat.mp4")
+
+    @Test fun detectsTwitterSampleWithEvenFrames() {
+        assumeTrue(evenSample.exists())
+        val orig = evenSample.readBytes()
+        val a = Mp4Fix.analyzeMoov(Mp4Fix.findMoov(orig)!!)
+        assertTrue(a.fixable)
+        assertTrue(a.twitter)
+        val fixed = Mp4Fix.retime(orig)!!
+        val moov = Mp4Fix.findMoov(fixed)!!
+        assertFalse(Mp4Fix.analyzeMoov(moov).fixable)
+        // mdhd timescale is now 30000 (25 fps: 1200 per frame)
+        val i = String(moov, Charsets.ISO_8859_1).indexOf("mdhd") + 4
+        val ts = ((moov[i + 12].toLong() and 0xFF) shl 24) or ((moov[i + 13].toLong() and 0xFF) shl 16) or
+            ((moov[i + 14].toLong() and 0xFF) shl 8) or (moov[i + 15].toLong() and 0xFF)
+        assertEquals(30_000L, ts)
+        val o = Mp4Fix.topLevel(orig)!!.single { it.type == "mdat" }
+        val f = Mp4Fix.topLevel(fixed)!!.single { it.type == "mdat" }
+        assertArrayEquals(
+            orig.copyOfRange(o.start.toInt(), (o.start + o.size).toInt()),
+            fixed.copyOfRange(f.start.toInt(), (f.start + f.size).toInt()),
+        )
+    }
+
     @Test fun detectsTwitterSample() {
         assumeTrue(sample.exists())
         val a = Mp4Fix.analyzeMoov(Mp4Fix.findMoov(sample.readBytes())!!)

@@ -6,8 +6,14 @@ An Android app (Android 11+) that fixes two kinds of broken saves:
 - **Videos that won't play**, such as GIFs saved by the Twitter app. They are MP4s whose frames
   have uneven lengths (Twitter's muxer counts time in 1/100 s, so 30 fps frames last 3 or 4 ticks).
   Some galleries show them as a gray square at 0:00 and the player says "unsupported file type",
-  though VLC plays them. The fix rewrites only the file's index so every frame has the same length;
-  the video data is copied byte for byte and the total length stays the same.
+  though VLC plays them. The fix first rewrites the file's timing (every frame the same length,
+  a finer clock); the video data is copied byte for byte. Then, per the setting:
+  - **GIF** (default): a looping GIF is saved next to it and the MP4 goes to the trash.
+    GIFs are much larger (roughly 25-90x the MP4).
+  - **MP4**: the repaired video replaces the original. Small, but it plays as a video.
+  - **Choose each time**: tapping Fix shows "Save as: GIF / MP4".
+
+  Either way the fixed file gets the original's modified date back, so it keeps its gallery spot.
 
 Each file shows where it came from (Twitter, Reddit, … worked out from its folder, or from the
 file itself for Twitter videos) and what was wrong with it.
@@ -22,6 +28,7 @@ file itself for Twitter videos) and what was wrong with it.
   in the gallery. Android asks once per batch: "Allow GIF Fixer to modify N photos?"
 - **Fixed tab** lists every fixed file, its old name, its folder, and whether the dates were kept.
   Tap any entry to open it.
+- **Settings tab** holds save alerts and the GIF/MP4 choice.
 - **Alerts (optional)** show a notification a few seconds after a GIF is saved as a JPG.
   Tapping it opens the app straight to the Allow prompt. This uses WorkManager content
   triggers, so nothing runs in the background between saves.

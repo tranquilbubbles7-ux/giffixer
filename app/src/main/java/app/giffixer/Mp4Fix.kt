@@ -14,8 +14,14 @@ object Mp4Fix {
     private val CONTAINERS = setOf("moov", "trak", "mdia", "minf", "stbl", "edts", "dinf")
     private const val MAC_EPOCH_OFFSET = 2_082_844_800L // seconds from 1904-01-01 to 1970-01-01
 
-    /** fixable: one video track whose frames have uneven lengths. twitter: written by Twitter's muxer. */
+    /**
+     * fixable: one video track whose timing some phones can't read: uneven frame lengths, or
+     * Twitter's 1/100 s clock (its files fail even with even frames). twitter: written by Twitter's muxer.
+     */
     data class Analysis(val fixable: Boolean, val twitter: Boolean)
+
+    /** Twitter's muxer counts time in 1/100 s; a fixed file counts in 1/30000 s or finer. */
+    private const val COARSE_TIMESCALE = 1000
 
     class Box(val type: String, var payload: ByteArray, val children: MutableList<Box>?) {
         fun child(t: String) = children?.firstOrNull { it.type == t }
@@ -122,12 +128,22 @@ object Mp4Fix {
         return deltas.size > 1
     }
 
+    private fun timescale(mdhd: Box): Long =
+        if (mdhd.payload[0].toInt() == 1) u32(mdhd.payload, 20) else u32(mdhd.payload, 12)
+
+    private fun isTwitter(trak: Box): Boolean {
+        val hdlr = trak.find("mdia", "hdlr")!!.payload
+        val name = if (hdlr.size > 24) String(hdlr, 24, hdlr.size - 24, Charsets.ISO_8859_1) else ""
+        return name.contains("Twitter", ignoreCase = true)
+    }
+
+    private fun needsFix(t: Track): Boolean =
+        uneven(sttsEntries(t.stts)) || (isTwitter(t.trak) && timescale(t.mdhd) < COARSE_TIMESCALE)
+
     fun analyzeMoov(moov: ByteArray): Analysis {
         val box = parseMoov(moov)
         val track = onlyVideoTrack(box) ?: return Analysis(false, false)
-        val hdlr = track.trak.find("mdia", "hdlr")!!.payload
-        val name = if (hdlr.size > 24) String(hdlr, 24, hdlr.size - 24, Charsets.ISO_8859_1) else ""
-        return Analysis(uneven(sttsEntries(track.stts)), name.contains("Twitter", ignoreCase = true))
+        return Analysis(needsFix(track), isTwitter(track.trak))
     }
 
     /** The moov box (header included) of a whole file in memory. */
@@ -153,7 +169,7 @@ object Mp4Fix {
         val moov = parseMoov(file.copyOfRange(oldMoovStart, oldMoovEnd))
         val t = onlyVideoTrack(moov) ?: return null
         val entries = sttsEntries(t.stts)
-        if (!uneven(entries)) return null
+        if (!needsFix(t)) return null
 
         // Decode and presentation times as they are now.
         val n = entries.sumOf { it.first }.toInt()

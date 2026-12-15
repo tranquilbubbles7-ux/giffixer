@@ -63,6 +63,8 @@ data class UiState(
     val lastCheck: Long = 0L,
     /** The Fixed tab lists only fixes made after this time (its Clear list button sets it). */
     val fixedSince: Long = 0L,
+    /** How broken Twitter GIFs are saved (Settings tab). */
+    val twitterFormat: TwitterFormat = TwitterFormat.GIF,
 ) {
     val fixedTab get() = history.filter { it.fixedAt > fixedSince }
 }
@@ -70,11 +72,15 @@ data class UiState(
 class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val ctx get() = getApplication<Application>()
     private val _state = MutableStateFlow(
-        UiState(history = History.load(app), watchEnabled = Watcher.isEnabled(app), fixedSince = History.fixedSince(app))
+        UiState(
+            history = History.load(app), watchEnabled = Watcher.isEnabled(app), fixedSince = History.fixedSince(app),
+            twitterFormat = Settings.twitterFormat(app),
+        )
     )
     val state = _state.asStateFlow()
 
     private var awaitingApproval: List<MediaItem> = emptyList()
+    private var awaitingSaveAs: SaveAs = SaveAs.GIF
 
     /** Opened from the alert: refresh the list and show the Found tab. Nothing is fixed until you tap Fix. */
     fun openedFromAlert() {
@@ -221,10 +227,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Asks Android for permission to rename these files (one system dialog for all). */
-    fun requestFix(items: List<MediaItem>) {
+    fun setTwitterFormat(f: TwitterFormat) {
+        Settings.setTwitterFormat(ctx, f)
+        _state.update { it.copy(twitterFormat = f) }
+    }
+
+    /**
+     * Asks Android for permission to change these files (one system dialog for all).
+     * [saveAs]: for broken Twitter GIFs; null uses the setting.
+     */
+    fun requestFix(items: List<MediaItem>, saveAs: SaveAs? = null) {
         if (items.isEmpty() || _state.value.fixing) return
         awaitingApproval = items
+        awaitingSaveAs = saveAs ?: if (_state.value.twitterFormat == TwitterFormat.MP4) SaveAs.MP4 else SaveAs.GIF
         val req = MediaStore.createWriteRequest(ctx.contentResolver, items.map { it.uri })
         _state.update { it.copy(pendingRequest = req.intentSender) }
     }
@@ -240,10 +255,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             _state.update { it.copy(fixing = true) }
-            val records = withContext(Dispatchers.IO) {
-                items.map { Fixer.fix(ctx, it) }.also { History.add(ctx, it) }
+            val saveAs = awaitingSaveAs
+            val results = withContext(Dispatchers.IO) {
+                items.map { it to Fixer.fix(ctx, it, saveAs) }.also { r -> History.add(ctx, r.map { it.second }) }
             }
-            val fixed = records.filter { it.ok }.map { it.uri }.toSet()
+            val records = results.map { it.second }
+            // A GIF made from a video is a new file, so match by the item that was fixed.
+            val fixed = results.filter { it.second.ok }.map { it.first.uri.toString() }.toSet()
             val failed = records.count { !it.ok }
             val msg = buildString {
                 append("Fixed ${fixed.size} ${noun(records.filter { it.ok }.map { it.kind }, fixed.size)}")
