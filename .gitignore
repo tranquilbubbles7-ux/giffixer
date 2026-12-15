@@ -4,3 +4,5 @@ build/
 .kotlin/
 *.apk
 
+# Test files (e.g. saved media from the phone) stay out of git and releases.
+example/

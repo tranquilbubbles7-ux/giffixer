@@ -1,0 +1,59 @@
+package app.giffixer
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+import java.io.File
+
+/**
+ * Uses the sample in the project's example/ folder (not in git). Skipped when it's missing.
+ * variants/v3_retime30.mp4 is the hand-made fix that was confirmed to play on the phone.
+ */
+class Mp4FixTest {
+    private val dir = File("../example")
+    private val sample = File(dir, "2124859371993620533.mp4")
+    private val confirmed = File(dir, "variants/v3_retime30.mp4")
+
+    @Test fun detectsTwitterSample() {
+        assumeTrue(sample.exists())
+        val a = Mp4Fix.analyzeMoov(Mp4Fix.findMoov(sample.readBytes())!!)
+        assertTrue(a.fixable)
+        assertTrue(a.twitter)
+    }
+
+    @Test fun matchesTheVersionThatPlayedOnThePhone() {
+        assumeTrue(sample.exists() && confirmed.exists())
+        val fixed = Mp4Fix.retime(sample.readBytes())
+        assertNotNull(fixed)
+        assertArrayEquals(confirmed.readBytes(), fixed)
+    }
+
+    @Test fun fixedFileIsNoLongerFlaggedAndCannotBeFixedTwice() {
+        assumeTrue(sample.exists())
+        val fixed = Mp4Fix.retime(sample.readBytes(), dateMillis = 1_700_000_000_000)!!
+        assertFalse(Mp4Fix.analyzeMoov(Mp4Fix.findMoov(fixed)!!).fixable)
+        assertNull(Mp4Fix.retime(fixed))
+    }
+
+    @Test fun keepsVideoDataAndWritesDate() {
+        assumeTrue(sample.exists())
+        val orig = sample.readBytes()
+        val fixed = Mp4Fix.retime(orig, dateMillis = 1_700_000_000_000)!!
+        val o = Mp4Fix.topLevel(orig)!!.single { it.type == "mdat" }
+        val f = Mp4Fix.topLevel(fixed)!!.single { it.type == "mdat" }
+        assertArrayEquals(
+            orig.copyOfRange(o.start.toInt(), (o.start + o.size).toInt()),
+            fixed.copyOfRange(f.start.toInt(), (f.start + f.size).toInt()),
+        )
+        val moov = Mp4Fix.findMoov(fixed)!!
+        val i = String(moov, Charsets.ISO_8859_1).indexOf("mvhd") + 4
+        val created = ((moov[i + 4].toLong() and 0xFF) shl 24) or ((moov[i + 5].toLong() and 0xFF) shl 16) or
+            ((moov[i + 6].toLong() and 0xFF) shl 8) or (moov[i + 7].toLong() and 0xFF)
+        assertEquals(1_700_000_000L + 2_082_844_800L, created)
+    }
+}

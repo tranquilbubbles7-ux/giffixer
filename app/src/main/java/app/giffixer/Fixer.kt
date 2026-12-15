@@ -2,10 +2,15 @@ package app.giffixer
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaMetadataRetriever
+import android.media.MediaScannerConnection
+import android.net.Uri
 import android.provider.MediaStore.MediaColumns
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 data class FixRecord(
     val uri: String,
@@ -18,11 +23,22 @@ data class FixRecord(
     val ok: Boolean,
     val datesKept: Boolean,
     val error: String?,
+    val kind: Kind = Kind.GIF_AS_JPG,
+    /** "Twitter", "Reddit"… null when unknown. Older entries work it out from [folder]. */
+    val source: String? = null,
 ) {
+    val isVideo: Boolean get() = kind == Kind.BROKEN_VIDEO
+
+    /** The folder without the "Internal storage/" older versions saved. */
+    val folderLabel: String get() = Sources.shortFolder(folder)
+
+    val sourceLabel: String? get() = source ?: Sources.fromPath(folderLabel)
+
     fun toJson() = JSONObject()
         .put("uri", uri).put("oldName", oldName).put("newName", newName).put("folder", folder)
         .put("size", size).put("galleryDate", galleryDate).put("fixedAt", fixedAt)
         .put("ok", ok).put("datesKept", datesKept).put("error", error ?: JSONObject.NULL)
+        .put("kind", kind.name).put("source", source ?: JSONObject.NULL)
 
     companion object {
         fun fromJson(o: JSONObject) = FixRecord(
@@ -32,18 +48,102 @@ data class FixRecord(
             fixedAt = o.getLong("fixedAt"), ok = o.getBoolean("ok"),
             datesKept = o.optBoolean("datesKept"),
             error = if (o.isNull("error")) null else o.optString("error"),
+            kind = runCatching { Kind.valueOf(o.optString("kind")) }.getOrDefault(Kind.GIF_AS_JPG),
+            source = if (o.isNull("source")) null else o.optString("source").ifEmpty { null },
         )
     }
 }
 
 object Fixer {
+    /** Caller must already hold write access (MediaStore.createWriteRequest). */
+    fun fix(ctx: Context, item: MediaItem): FixRecord =
+        if (item.isVideo) fixVideo(ctx, item) else fixGif(ctx, item)
+
+    /**
+     * Rewrites a video's timing so every frame has the same length (see [Mp4Fix]), in place:
+     * same gallery entry, same name. The fixed copy is checked with Android's own reader before
+     * the original is touched, and the original is put back if writing fails.
+     */
+    private fun fixVideo(ctx: Context, item: MediaItem): FixRecord {
+        val resolver = ctx.contentResolver
+        var problem: String? = null
+        var after: MediaItem? = null
+        var newSize = item.size
+        try {
+            require(item.size in 1..200L * 1024 * 1024) { "Too large for a GIF" }
+            val original = resolver.openInputStream(item.uri)?.use { it.readBytes() }
+                ?: error("Couldn't read the file")
+            // The creation time inside the file becomes its date taken, so it keeps its gallery spot.
+            val fixed = Mp4Fix.retime(original, dateMillis = item.galleryDateMillis)
+                ?: error("This video's layout isn't one GIF Fixer can repair")
+            check(Mp4Fix.findMoov(fixed)?.let { Mp4Fix.analyzeMoov(it).fixable } == false) { "Repair didn't take" }
+            val tmp = File(ctx.cacheDir, "check-${item.id}.mp4")
+            try {
+                tmp.writeBytes(fixed)
+                check(readableDurationMs(tmp) > 0) { "Android can't read the repaired copy either" }
+            } finally {
+                tmp.delete()
+            }
+            try {
+                resolver.openOutputStream(item.uri, "wt")?.use { it.write(fixed) } ?: error("Couldn't write the file")
+            } catch (e: Exception) {
+                runCatching { resolver.openOutputStream(item.uri, "wt")?.use { it.write(original) } }
+                throw e
+            }
+            newSize = fixed.size.toLong()
+            rescan(ctx, item.uri)
+            after = GifScanner.queryOne(resolver, item.uri)
+            if ((after?.durationMs ?: 0) <= 0) problem = "Repaired, but the gallery still lists it as 0:00"
+        } catch (e: Exception) {
+            problem = e.message ?: e.javaClass.simpleName
+        }
+        val ok = problem == null
+        return FixRecord(
+            uri = item.uri.toString(),
+            oldName = item.name,
+            newName = after?.name ?: item.name,
+            folder = (after ?: item).folderLabel,
+            size = newSize,
+            galleryDate = item.galleryDateMillis,
+            fixedAt = System.currentTimeMillis(),
+            ok = ok,
+            datesKept = after != null && after.galleryDateMillis / 1000 == item.galleryDateMillis / 1000,
+            error = problem,
+            kind = Kind.BROKEN_VIDEO,
+            source = item.source,
+        )
+    }
+
+    /** Length in ms as Android's media scanner would read it; 0 if it can't. */
+    private fun readableDurationMs(file: File): Long {
+        val r = MediaMetadataRetriever()
+        return try {
+            r.setDataSource(file.path)
+            r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+        } catch (e: Exception) {
+            0L
+        } finally {
+            runCatching { r.release() }
+        }
+    }
+
+    /** Has Android read the file again (length, date taken) and waits for it, up to 10 s. */
+    private fun rescan(ctx: Context, uri: Uri) {
+        @Suppress("DEPRECATION")
+        val path = ctx.contentResolver.query(uri, arrayOf(MediaColumns.DATA), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        } ?: return
+        val done = CountDownLatch(1)
+        MediaScannerConnection.scanFile(ctx, arrayOf(path), null) { _, _ -> done.countDown() }
+        done.await(10, TimeUnit.SECONDS)
+    }
+
     /**
      * Renames the file through Android's media database rather than the raw file system.
      * That updates the existing gallery entry in place (same id, same dates), so the GIF
      * stays exactly where it was in the gallery instead of showing up as a "new" item.
-     * Caller must already hold write access (MediaStore.createWriteRequest).
      */
-    fun fix(ctx: Context, item: MediaItem): FixRecord {
+    private fun fixGif(ctx: Context, item: MediaItem): FixRecord {
         val resolver = ctx.contentResolver
         val newName = item.name.substringBeforeLast('.', item.name) + ".gif"
         var error: String? = null
@@ -80,6 +180,8 @@ object Fixer {
             ok = ok,
             datesKept = datesKept,
             error = if (ok) null else (error ?: "Android left the name as \"$finalName\""),
+            kind = Kind.GIF_AS_JPG,
+            source = item.source,
         )
     }
 }

@@ -158,21 +158,23 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private fun readPermission() =
-    if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES
-    else Manifest.permission.READ_EXTERNAL_STORAGE
+/** Photos for GIFs saved as .jpg, videos for Twitter GIFs that won't play. One "Photos and videos" prompt. */
+private fun readPermissions() =
+    if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
+    else arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
 
 /** Needed (with media management) for Android to skip its "Allow…?" prompt. Comes with photo access, no dialog. */
 private fun hasMediaLocation(ctx: Context) =
     ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_MEDIA_LOCATION) ==
         PackageManager.PERMISSION_GRANTED
 
-private fun hasReadAccess(ctx: Context) =
-    ContextCompat.checkSelfPermission(ctx, readPermission()) == PackageManager.PERMISSION_GRANTED
+private fun hasReadAccess(ctx: Context) = readPermissions().all {
+    ContextCompat.checkSelfPermission(ctx, it) == PackageManager.PERMISSION_GRANTED
+}
 
-private fun openMedia(ctx: Context, uri: Uri) {
+private fun openMedia(ctx: Context, uri: Uri, video: Boolean) {
     val i = Intent(Intent.ACTION_VIEW)
-        .setDataAndType(uri, "image/*")
+        .setDataAndType(uri, if (video) "video/*" else "image/*")
         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     try {
         ctx.startActivity(i)
@@ -344,7 +346,7 @@ fun GifFixerScreen(vm: MainViewModel) {
         else vm.setWatch(on)
         scope.launch {
             snackbar.currentSnackbarData?.dismiss()
-            snackbar.showSnackbar(if (on) "Notifications when GIFs are saved as .jpg enabled" else "Save alerts off")
+            snackbar.showSnackbar(if (on) "Notifications when saved files need fixing enabled" else "Save alerts off")
         }
     }
 
@@ -385,7 +387,7 @@ fun GifFixerScreen(vm: MainViewModel) {
                             .padding(horizontal = 16.dp, vertical = 8.dp).height(42.dp),
                     ) {
                         val n = state.toFix.size
-                        Text(if (state.fixing) "Fixing…" else "Fix all $n GIF${if (n == 1) "" else "s"}")
+                        Text(if (state.fixing) "Fixing…" else "Fix all $n ${noun(state.toFix.map { it.kind })}")
                     }
                 }
             }
@@ -399,7 +401,7 @@ fun GifFixerScreen(vm: MainViewModel) {
             }
             if (!hasAccess) {
                 AccessCard(
-                    onAllow = { permLauncher.launch(arrayOf(readPermission(), Manifest.permission.ACCESS_MEDIA_LOCATION)) },
+                    onAllow = { permLauncher.launch(readPermissions() + Manifest.permission.ACCESS_MEDIA_LOCATION) },
                     onSettings = {
                         ctx.startActivity(
                             Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
@@ -418,8 +420,8 @@ fun GifFixerScreen(vm: MainViewModel) {
                 }
                 // Swipe left/right between the tabs.
                 HorizontalPager(pager, Modifier.weight(1f).fillMaxWidth(), verticalAlignment = Alignment.Top) { page ->
-                    if (page == 0) ToFixList(state, vm, onOpen = { openMedia(ctx, it) }, onFix = { askToFix(listOf(it)) }, onTrash = vm::requestTrash)
-                    else FixedList(state.fixedTab, state.gone, onOpen = { openMedia(ctx, Uri.parse(it)) }, onClear = vm::clearFixedTab, since = state.fixedSince)
+                    if (page == 0) ToFixList(state, vm, onOpen = { openMedia(ctx, it.uri, it.isVideo) }, onFix = { askToFix(listOf(it)) }, onTrash = vm::requestTrash)
+                    else FixedList(state.fixedTab, state.gone, onOpen = { openMedia(ctx, Uri.parse(it.uri), it.isVideo) }, onClear = vm::clearFixedTab, since = state.fixedSince)
                 }
             }
         }
@@ -450,7 +452,7 @@ fun GifFixerScreen(vm: MainViewModel) {
         exit = slideOutHorizontally(tween(250)) { it },
     ) {
         HistoryScreen(state, onBack = { showHistory = false },
-            onOpen = { openMedia(ctx, Uri.parse(it)) }, onClear = vm::clearHistory, onRemove = vm::removeRecord)
+            onOpen = { openMedia(ctx, Uri.parse(it.uri), it.isVideo) }, onClear = vm::clearHistory, onRemove = vm::removeRecord)
     }
 
     // Short notices ("Moved to trash", "Fixed 1 GIF") as a small floating pill, above the Fix all bar.
@@ -484,7 +486,7 @@ fun GifFixerScreen(vm: MainViewModel) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun HistoryScreen(
-    state: UiState, onBack: () -> Unit, onOpen: (String) -> Unit, onClear: () -> Unit, onRemove: (FixRecord) -> Unit,
+    state: UiState, onBack: () -> Unit, onOpen: (FixRecord) -> Unit, onClear: () -> Unit, onRemove: (FixRecord) -> Unit,
 ) {
     var confirm by remember { mutableStateOf(false) }
     Scaffold(
@@ -568,9 +570,10 @@ private fun StopAskingRow(onTurnOn: () -> Unit) {
 private fun AccessCard(onAllow: () -> Unit, onSettings: () -> Unit) {
     Card(Modifier.padding(16.dp).fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("Photo access needed", style = MaterialTheme.typography.titleMedium)
+            Text("Photo and video access needed", style = MaterialTheme.typography.titleMedium)
             Text(
-                "GIF Fixer needs to look at your photos to find GIFs that were saved as JPGs. " +
+                "GIF Fixer looks at your photos and videos to find GIFs saved as JPGs and saved " +
+                    "videos that won't play, like Twitter GIFs. " +
                     "Choose \"Allow all\" when asked. Nothing leaves your phone."
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -594,9 +597,13 @@ private fun StatusHeader(state: UiState) {
     val progress by animateFloatAsState(target, tween(if (target == 0f) 0 else 600), label = "scan")
     val scan = when {
         // Counts only when the scan is slow enough to read them (e.g. the first one).
-        state.scanning && state.slowScan && state.total > 0 -> "Checking ${state.checked} of ${state.total} JPGs…"
+        state.scanning && state.slowScan && state.total > 0 -> "Checking ${state.checked} of ${state.total} files…"
         state.scanning -> "Scanning…"
-        state.scannedOnce -> "${state.total} JPG${if (state.total == 1) "" else "s"} checked"
+        state.scannedOnce -> {
+            val j = state.jpgsChecked
+            val v = state.videosChecked
+            "$j JPG${if (j == 1) "" else "s"}" + (if (v > 0) ", $v video${if (v == 1) "" else "s"}" else "") + " checked"
+        }
         else -> "Not scanned yet"
     }
     val alerts = when {
@@ -705,7 +712,7 @@ private fun lastCheckFmt(ms: Long): String =
     else dateTimeFmt.format(Date(ms))
 
 @Composable
-private fun ToFixList(state: UiState, vm: MainViewModel, onOpen: (Uri) -> Unit, onFix: (MediaItem) -> Unit, onTrash: (MediaItem) -> Unit) {
+private fun ToFixList(state: UiState, vm: MainViewModel, onOpen: (MediaItem) -> Unit, onFix: (MediaItem) -> Unit, onTrash: (MediaItem) -> Unit) {
     val ctx = LocalContext.current
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -730,7 +737,7 @@ private fun ToFixList(state: UiState, vm: MainViewModel, onOpen: (Uri) -> Unit, 
                     modifier = Modifier.emptyAnimation(this),
                     text = when {
                         state.scanning -> "Scanning…"
-                        state.scannedOnce -> "No GIFs saved as .jpg"
+                        state.scannedOnce -> "Nothing to fix"
                         else -> ""
                     }
                 )
@@ -746,11 +753,13 @@ private fun ToFixList(state: UiState, vm: MainViewModel, onOpen: (Uri) -> Unit, 
                 highlight = newColor.copy(alpha = 0.28f * tint),
                 model = item.uri,
                 title = item.name,
+                source = item.source,
+                problem = item.kind.label,
                 lines = listOf(
                     item.folderLabel,
                     "${Formatter.formatShortFileSize(ctx, item.size)} · ${dateFmt.format(Date(item.galleryDateMillis))}",
                 ),
-                onClick = { onOpen(item.uri) },
+                onClick = { onOpen(item) },
                 trailing = {
                     IconButton(onClick = { onTrash(item) }, enabled = !state.fixing) {
                         Icon(Icons.Outlined.Delete, contentDescription = "Move to trash",
@@ -789,7 +798,7 @@ private fun ToFixList(state: UiState, vm: MainViewModel, onOpen: (Uri) -> Unit, 
 private fun FixedList(
     history: List<FixRecord>,
     gone: Map<String, Boolean>,
-    onOpen: (String) -> Unit,
+    onOpen: (FixRecord) -> Unit,
     onClear: (() -> Unit)?,
     emptyText: String = "Files you fix will be listed here.",
     /** History only: an X on each row removes that entry from the list. */
@@ -827,21 +836,24 @@ private fun FixedList(
                 trashed == true -> "In the trash" to goneColor()
                 trashed == false -> "Deleted" to goneColor()
                 !r.ok -> "Couldn't fix: ${r.error}" to MaterialTheme.colorScheme.error
-                !r.datesKept -> "Renamed, but Android changed its date" to MaterialTheme.colorScheme.tertiary
+                !r.datesKept -> "${if (r.isVideo) "Fixed" else "Renamed"}, but Android changed its date" to
+                    MaterialTheme.colorScheme.tertiary
                 else -> null to Color.Unspecified
             }
             MediaRow(
                 modifier = Modifier.rowAnimation(this),
                 model = Uri.parse(r.uri),
                 title = r.newName,
+                source = r.sourceLabel,
+                problem = r.kind.label,
                 lines = listOf(
-                    r.folder.replace(" › ", "/"), // entries saved by v1.0.1 used ›
+                    r.folderLabel,
                     "${Formatter.formatShortFileSize(ctx, r.size)} · ${dateFmt.format(Date(r.galleryDate))}",
                     "Fixed ${dateTimeFmt.format(Date(r.fixedAt))}",
                 ),
                 statusLine = status,
                 statusColor = color,
-                onClick = { onOpen(r.uri) },
+                onClick = { onOpen(r) },
                 thumbnailOpens = true,
                 missing = trashed != null,
                 trailing = onRemove?.let { remove ->
@@ -863,6 +875,10 @@ private fun MediaRow(
     title: String,
     lines: List<String>,
     onClick: () -> Unit,
+    /** The app the file came from ("Twitter"), shown as a colored label; null hides it. */
+    source: String? = null,
+    /** What was wrong with it ("GIF saved as .jpg"), shown as a gray label next to [source]. */
+    problem: String? = null,
     statusLine: String? = null,
     statusColor: Color = Color.Unspecified,
     trailing: (@Composable () -> Unit)? = null,
@@ -900,7 +916,9 @@ private fun MediaRow(
             model = model,
             contentDescription = if (thumbnailOpens) "Open" else null,
             contentScale = ContentScale.Crop,
+            // The gray shows when there's no picture to draw (a video Android can't read yet).
             modifier = Modifier.size(64.dp).clip(RoundedCornerShape(8.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant)
                 .then(if (thumbnailOpens) Modifier.clickable(onClick = onClick) else Modifier),
         )
         Spacer(Modifier.width(12.dp))
@@ -912,6 +930,16 @@ private fun MediaRow(
             )
         ) {
             FitTitle(title, fitted = fitted && thumbnailOpens, onCutOff = { cutOff = it })
+            if (source != null || problem != null) {
+                Row(Modifier.padding(vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    source?.let {
+                        Tag(it, MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
+                    }
+                    problem?.let {
+                        Tag(it, MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
             lines.forEach {
                 Text(
                     it, style = MaterialTheme.typography.bodySmall,
@@ -926,6 +954,17 @@ private fun MediaRow(
         trailing?.invoke()
     }
     HorizontalDivider(Modifier.padding(start = 92.dp))
+    }
+}
+
+/** Small rounded label, e.g. the app a file came from. */
+@Composable
+private fun Tag(text: String, container: Color, content: Color) {
+    Surface(shape = RoundedCornerShape(6.dp), color = container, contentColor = content) {
+        Text(
+            text, style = MaterialTheme.typography.labelSmall, maxLines = 1,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+        )
     }
 }
 

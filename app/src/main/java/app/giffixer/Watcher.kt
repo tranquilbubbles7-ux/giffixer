@@ -70,6 +70,12 @@ object Watcher {
                     JobInfo.TriggerContentUri.FLAG_NOTIFY_FOR_DESCENDANTS,
                 )
             )
+            .addTriggerContentUri(
+                JobInfo.TriggerContentUri(
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    JobInfo.TriggerContentUri.FLAG_NOTIFY_FOR_DESCENDANTS,
+                )
+            )
             .setTriggerContentUpdateDelay(1_000)
             .setTriggerContentMaxDelay(5_000)
             .build()
@@ -99,8 +105,9 @@ object Watcher {
     private fun setChecked(ctx: Context, v: Set<String>) = prefs(ctx).edit().putStringSet("checked", v).apply()
 
     /**
-     * Looks at JPGs added in the last few minutes and notifies about any that are GIFs.
-     * Only files not seen before are opened, and only their first 6 bytes are read.
+     * Looks at JPGs and unreadable videos added in the last few minutes and notifies about any
+     * that need fixing. Only files not seen before are opened: the first 6 bytes of a JPG,
+     * the index (a few KB) of a video.
      */
     internal fun check(ctx: Context) {
         val resolver = ctx.contentResolver
@@ -113,13 +120,16 @@ object Watcher {
         }
         val lastId = p.getLong("lastId", 0L)
         val now = System.currentTimeMillis()
-        val items = GifScanner.queryNewJpegs(resolver, lastId, now / 1000 - 600)
+        val since = now / 1000 - 600
+        val items = GifScanner.queryNewJpegs(resolver, lastId, since) +
+            runCatching { GifScanner.queryNewVideoCandidates(resolver, lastId, since) }.getOrDefault(emptyList())
+        // Pictures and videos share one id sequence, so one lastId covers both.
         p.edit().putLong("lastId", maxOf(lastId, items.maxOfOrNull { it.id } ?: 0L)).putLong("lastCheck", now).apply()
-        val seen = checked(ctx) // entries are "uri|1" for a GIF, "uri|0" for a real JPG
+        val seen = checked(ctx) // entries are "uri|1" for a file to fix, "uri|0" for one that's fine
         val known = seen.associate { it.substringBeforeLast('|') to it.endsWith("|1") }
         val results = items.associate { item ->
             val key = item.uri.toString()
-            key to (known[key] ?: (GifScanner.isGif(resolver, item.uri) == true))
+            key to (known[key] ?: GifScanner.check(resolver, item).let { it != null && it != GifScanner.NOT_BROKEN })
         }
         setChecked(ctx, results.map { (k, gif) -> if (gif) "$k|1" else "$k|0" }.toSet())
         val gifs = results.filterValues { it }.keys
@@ -130,7 +140,11 @@ object Watcher {
             return
         }
         prefs(ctx).edit().putStringSet("seenInApp", seenInApp(ctx) intersect gifs).apply()
-        if (fresh.isNotEmpty()) Notifier.show(ctx, (gifs - seenInApp(ctx)).size)
+        if (fresh.isNotEmpty()) {
+            val unseen = gifs - seenInApp(ctx)
+            val videos = unseen.count { android.net.Uri.parse(it).pathSegments.contains("video") }
+            Notifier.show(ctx, gifs = unseen.size - videos, videos = videos)
+        }
     }
 }
 
@@ -158,7 +172,7 @@ class RearmReceiver : BroadcastReceiver() {
 object Notifier {
     private const val CHANNEL = "new_gifs"
 
-    fun show(ctx: Context, count: Int) {
+    fun show(ctx: Context, gifs: Int, videos: Int) {
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
@@ -173,7 +187,11 @@ object Notifier {
         val pi = PendingIntent.getActivity(
             ctx, 0, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val title = if (count == 1) "GIF saved as .jpg" else "$count GIFs saved as .jpg"
+        val title = when {
+            videos == 0 -> if (gifs == 1) "GIF saved as .jpg" else "$gifs GIFs saved as .jpg"
+            gifs == 0 -> if (videos == 1) "Saved video won't play" else "$videos saved videos won't play"
+            else -> "${gifs + videos} saved files need fixing"
+        }
         val n = NotificationCompat.Builder(ctx, CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_gif)
             .setContentTitle(title)

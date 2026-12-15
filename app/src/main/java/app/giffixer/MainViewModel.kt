@@ -17,12 +17,25 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/** "GIF"/"GIFs", "video"/"videos", or "file"/"files" for a mix. */
+fun noun(kinds: Collection<Kind>, count: Int = kinds.size): String {
+    val word = when {
+        kinds.isNotEmpty() && kinds.all { it == Kind.GIF_AS_JPG } -> "GIF"
+        kinds.isNotEmpty() && kinds.all { it == Kind.BROKEN_VIDEO } -> "video"
+        else -> "file"
+    }
+    return if (count == 1) word else word + "s"
+}
+
 data class UiState(
     val scanning: Boolean = false,
     val checked: Int = 0,
     val total: Int = 0,
     val scannedOnce: Boolean = false,
     val toFix: List<MediaItem> = emptyList(),
+    /** What the last scan looked at: every .jpg, and the videos Android couldn't read. */
+    val jpgsChecked: Int = 0,
+    val videosChecked: Int = 0,
     val history: List<FixRecord> = emptyList(),
     val fixing: Boolean = false,
     val pendingRequest: IntentSender? = null,
@@ -121,6 +134,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         ctx.contentResolver.registerContentObserver(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, mediaObserver)
+        ctx.contentResolver.registerContentObserver(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, mediaObserver)
     }
 
     override fun onCleared() = ctx.contentResolver.unregisterContentObserver(mediaObserver)
@@ -176,12 +190,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 delay(1000)
                 _state.update { if (it.scanning) it.copy(slowScan = true) else it }
             }
-            val scanned = withContext(Dispatchers.IO) {
+            val result = withContext(Dispatchers.IO) {
                 runCatching { scannedNewestId = GifScanner.newestId(ctx.contentResolver) }
                 runCatching {
                     GifScanner.scanAll(ctx) { c, t -> _state.update { it.copy(checked = c, total = t) } }
-                }.getOrElse { emptyList() }
+                }.getOrElse { ScanResult(emptyList(), 0, 0) }
             }
+            val scanned = result.found
             // A cached scan takes milliseconds; stay on "Scanning" long enough to read and see the bar fill.
             delay(800 - (System.currentTimeMillis() - started))
             slow.cancel()
@@ -197,9 +212,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (hadList) u !in before else u in alerted
             }.toSet()
             _state.update {
-                if (newUris.isEmpty()) it.copy(scanning = false, slowScan = false, scannedOnce = true, toFix = found)
+                if (newUris.isEmpty()) it.copy(scanning = false, slowScan = false, scannedOnce = true, toFix = found,
+                    jpgsChecked = result.jpgs, videosChecked = result.videos)
                 else it.copy(
                     scanning = false, slowScan = false, scannedOnce = true, toFix = found,
+                    jpgsChecked = result.jpgs, videosChecked = result.videos,
                     newUris = newUris, newFoundEvent = it.newFoundEvent + 1, newCount = newUris.size,
                     newTop = found.first { f -> f.uri.toString() in newUris }.uri.toString(),
                     // The list shows the pill only if the new items are out of view (see showNewPill).
@@ -236,7 +253,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val fixed = records.filter { it.ok }.map { it.uri }.toSet()
             val failed = records.count { !it.ok }
             val msg = buildString {
-                append("Fixed ${fixed.size} GIF${if (fixed.size == 1) "" else "s"}")
+                append("Fixed ${fixed.size} ${noun(records.filter { it.ok }.map { it.kind }, fixed.size)}")
                 if (failed > 0) append(", $failed couldn't be fixed")
                 append(".")
             }

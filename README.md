@@ -1,7 +1,19 @@
 # GIF Fixer
 
-An Android app (Android 11+) that finds GIFs saved with a `.jpg`/`.jpeg` name, such as from the
-Reddit app, and renames them to `.gif`.
+An Android app (Android 11+) that fixes two kinds of broken saves:
+
+- **GIFs saved as `.jpg`/`.jpeg`**, such as from the Reddit app: renamed to `.gif`.
+- **Videos that won't play**, such as GIFs saved by the Twitter app. They are MP4s whose frames
+  have uneven lengths (Twitter's muxer counts time in 1/100 s, so 30 fps frames last 3 or 4 ticks).
+  Some galleries show them as a gray square at 0:00 and the player says "unsupported file type",
+  though VLC plays them. The fix rewrites only the file's index so every frame has the same length;
+  the video data is copied byte for byte and the total length stays the same.
+
+Each file shows where it came from (Twitter, Reddit, … worked out from its folder, or from the
+file itself for Twitter videos) and what was wrong with it.
+
+- **Video scanning stays fast.** Only videos Android couldn't read (no length on record), plus any
+  in a Twitter folder, are opened, and only their index (a few KB) is read.
 
 - **Detection** reads the first 6 bytes of each JPG. Every GIF starts with `GIF87a`/`GIF89a`,
   so file size doesn't matter and real photos are never flagged.
@@ -28,6 +40,7 @@ tap **Allow access**, and choose **Allow all**.
 ## Release an update (on the PC)
     .\release.ps1 -Notes "What changed"              # 1.0.0 -> 1.0.1
     .\release.ps1 -Bump minor -Notes "New feature"    # 1.0.1 -> 1.1.0
+    .\release.ps1 -NoBump -Notes "..."                # version.properties already set
 
 The script bumps `version.properties`, builds a signed APK, commits, tags, pushes, and creates
 the GitHub release. Needs `gh` signed in, JDK 17+, and the Android SDK at `%USERPROFILE%\Android\Sdk`.
