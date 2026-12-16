@@ -294,6 +294,12 @@ object GifScanner {
     val NOT_BROKEN = MediaItem(0, "", Uri.EMPTY, "", "", 0, 0, 0, null)
 
     /**
+     * Bump when video detection changes: videos remembered as fine are then checked again.
+     * (1.2.0 missed Twitter GIFs with even frames that 1.1.x had remembered as fine.)
+     */
+    private const val VIDEO_CHECK_VERSION = 2
+
+    /**
      * Checks every .jpg, and the few videos Android couldn't read. Files already known to be fine
      * (same id, size and modified date as last time) are skipped, so repeat scans are fast.
      */
@@ -302,23 +308,31 @@ object GifScanner {
         val jpgs = queryJpegs(resolver)
         val vids = runCatching { queryVideoCandidates(resolver) }.getOrDefault(emptyList())
         val all = jpgs + vids
-        val cacheFile = File(ctx.filesDir, "known_jpegs.txt") // keys of files that are fine (videos too)
-        val known = runCatching { cacheFile.readLines().toHashSet() }.getOrDefault(hashSetOf())
-        val stillFine = HashSet<String>()
+        val jpgCache = File(ctx.filesDir, "known_jpegs.txt")
+        val videoCache = File(ctx.filesDir, "known_videos_v$VIDEO_CHECK_VERSION.txt")
+        // Older versions kept videos in known_jpegs.txt too; only its JPGs are trusted.
+        val knownJpgs = runCatching { jpgCache.readLines().toHashSet() }.getOrDefault(hashSetOf())
+        val knownVideos = runCatching { videoCache.readLines().toHashSet() }.getOrDefault(hashSetOf())
+        val fineJpgs = HashSet<String>()
+        val fineVideos = HashSet<String>()
         val found = mutableListOf<MediaItem>()
         progress(0, all.size)
         all.forEachIndexed { i, item ->
             val key = item.cacheKey
-            if (key in known) {
-                stillFine += key
+            val fine = if (item.isVideo) fineVideos else fineJpgs
+            if (key in (if (item.isVideo) knownVideos else knownJpgs)) {
+                fine += key
             } else when (val r = check(resolver, item)) {
                 null -> {} // unreadable right now; try again next scan
-                NOT_BROKEN -> stillFine += key
+                NOT_BROKEN -> fine += key
                 else -> found += r
             }
             if (i % 25 == 0 || i == all.lastIndex) progress(i + 1, all.size)
         }
-        runCatching { cacheFile.writeText(stillFine.joinToString("\n")) }
+        runCatching { jpgCache.writeText(fineJpgs.joinToString("\n")) }
+        runCatching { videoCache.writeText(fineVideos.joinToString("\n")) }
+        // Remembered by older versions' detection: no longer trusted.
+        ctx.filesDir.listFiles { f -> f.name.startsWith("known_videos_") && f != videoCache }?.forEach { it.delete() }
         return ScanResult(found, jpgs.size, vids.size)
     }
 }

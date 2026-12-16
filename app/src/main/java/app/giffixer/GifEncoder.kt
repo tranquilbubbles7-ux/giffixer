@@ -6,16 +6,24 @@ import java.io.OutputStream
 /**
  * Writes a looping animated GIF from video frames, one frame at a time (memory stays small).
  *
- * - Each frame gets its own 255-color palette (median cut), so colors stay close to the video.
+ * - One palette of up to 255 colors for the whole GIF ([Palette]), so a color looks the same in
+ *   every frame. Index 255 is always the transparent one.
  * - Pixels that barely changed since the last frame are left transparent, and each frame is
  *   cropped to the area that changed. Video noise would otherwise redraw every pixel each frame.
  * - A frame that changes nothing adds its time to the previous one.
  *
  * Pure Kotlin, no Android classes, so it can be tested on a PC.
  */
-class GifEncoder(private val out: OutputStream, private val width: Int, private val height: Int) {
-    /** Displayed color of each pixel after the frames so far (what the next frame is compared with). */
+class GifEncoder(
+    private val out: OutputStream,
+    private val width: Int,
+    private val height: Int,
+    private val palette: IntArray,
+) {
+    /** Palette index shown at each pixel after the frames so far. */
     private val shown = IntArray(width * height)
+    /** Nearest palette index for each 15-bit color. */
+    private val lookup = nearestLookup(palette)
     private var frames = 0
     private var pending: ByteArray? = null // image data of the last frame, waiting for its delay
     private var pendingDelay = 0
@@ -23,10 +31,15 @@ class GifEncoder(private val out: OutputStream, private val width: Int, private 
 
     init {
         require(width in 1..65535 && height in 1..65535)
+        require(palette.size in 1..255)
         out.write("GIF89a".toByteArray(Charsets.US_ASCII))
         le16(width); le16(height)
-        out.write(0x70) // no global color table, 8 bits of color resolution
+        out.write(0x80 or 0x70 or 7) // global color table of 256 entries, 8 bits of color resolution
         out.write(0); out.write(0)
+        for (k in 0 until 256) {
+            val c = if (k < palette.size) palette[k] else 0
+            out.write((c shr 16) and 0xFF); out.write((c shr 8) and 0xFF); out.write(c and 0xFF)
+        }
         // Loop forever (NETSCAPE2.0 extension)
         out.write(byteArrayOf(0x21, 0xFF.toByte(), 11))
         out.write("NETSCAPE2.0".toByteArray(Charsets.US_ASCII))
@@ -38,15 +51,19 @@ class GifEncoder(private val out: OutputStream, private val width: Int, private 
         require(argb.size == width * height)
         val first = frames == 0
         frames++
-        // Which pixels changed enough to redraw, and the box around them.
-        val changed = BooleanArray(argb.size)
+        // New palette index per pixel, or TRANSPARENT where it still looks the same.
+        val idx = IntArray(argb.size)
         var minX = width; var minY = height; var maxX = -1; var maxY = -1
         for (y in 0 until height) {
             val row = y * width
             for (x in 0 until width) {
                 val i = row + x
-                if (first || differs(argb[i], shown[i])) {
-                    changed[i] = true
+                val c = argb[i]
+                val ci = lookup[key(c)]
+                if (!first && (ci == shown[i] || !differs(c, palette[shown[i]]))) {
+                    idx[i] = TRANSPARENT
+                } else {
+                    idx[i] = ci
                     if (x < minX) minX = x
                     if (x > maxX) maxX = x
                     if (y < minY) minY = y
@@ -61,45 +78,19 @@ class GifEncoder(private val out: OutputStream, private val width: Int, private 
         flush()
         val bw = maxX - minX + 1
         val bh = maxY - minY + 1
-
-        // Palette from the pixels that will be drawn.
-        val counts = IntArray(32768)
-        val sumR = LongArray(32768); val sumG = LongArray(32768); val sumB = LongArray(32768)
-        for (y in minY..maxY) for (x in minX..maxX) {
-            val i = y * width + x
-            if (!changed[i]) continue
-            val c = argb[i]
-            val k = key(c)
-            counts[k]++
-            sumR[k] += (c shr 16) and 0xFF; sumG[k] += (c shr 8) and 0xFF; sumB[k] += c and 0xFF
-        }
-        val (palette, lookup) = medianCut(counts, sumR, sumG, sumB, 255)
-        val transparent = palette.size // the index after the last color
-
-        // Indices for the box; update what's shown.
-        val idx = ByteArray(bw * bh)
+        val box = ByteArray(bw * bh)
         var p = 0
         for (y in minY..maxY) for (x in minX..maxX) {
             val i = y * width + x
-            if (changed[i]) {
-                val ci = lookup[key(argb[i])]
-                idx[p] = ci.toByte()
-                shown[i] = palette[ci]
-            } else {
-                idx[p] = transparent.toByte()
-            }
-            p++
+            val v = idx[i]
+            if (v != TRANSPARENT) shown[i] = v
+            box[p++] = v.toByte()
         }
-
-        val img = ByteArrayOutputStream(bw * bh / 2 + 1024)
+        val img = ByteArrayOutputStream(bw * bh / 2 + 64)
         img.write(0x2C)
         img.le16(minX); img.le16(minY); img.le16(bw); img.le16(bh)
-        img.write(0x80 or 7) // local color table with 256 entries
-        for (k in 0 until 256) {
-            val c = if (k < palette.size) palette[k] else 0
-            img.write((c shr 16) and 0xFF); img.write((c shr 8) and 0xFF); img.write(c and 0xFF)
-        }
-        lzw(idx, img)
+        img.write(0) // uses the global color table
+        lzw(box, img)
         pending = img.toByteArray()
         pendingDelay = delayCs
         pendingTransparent = !first
@@ -118,7 +109,7 @@ class GifEncoder(private val out: OutputStream, private val width: Int, private 
         // disposal 1 (leave in place), transparency flag
         out.write((1 shl 2) or (if (pendingTransparent) 1 else 0))
         le16(delay)
-        out.write(if (pendingTransparent) 255 else 0) // transparent index: past every palette color
+        out.write(TRANSPARENT)
         out.write(0)
         out.write(img)
         pending = null
@@ -127,9 +118,43 @@ class GifEncoder(private val out: OutputStream, private val width: Int, private 
     private fun le16(v: Int) { out.write(v and 0xFF); out.write((v shr 8) and 0xFF) }
     private fun ByteArrayOutputStream.le16(v: Int) { write(v and 0xFF); write((v shr 8) and 0xFF) }
 
+    /** Collects the colors of every frame; [build] picks the GIF's palette from them. */
+    class Palette {
+        private val counts = IntArray(32768)
+        private val sumR = LongArray(32768)
+        private val sumG = LongArray(32768)
+        private val sumB = LongArray(32768)
+
+        fun add(argb: IntArray) {
+            for (c in argb) {
+                val k = key(c)
+                counts[k]++
+                sumR[k] += (c shr 16) and 0xFF; sumG[k] += (c shr 8) and 0xFF; sumB[k] += c and 0xFF
+            }
+        }
+
+        fun build(): IntArray = medianCut(counts, sumR, sumG, sumB, 255).first
+    }
+
     companion object {
         /** Color difference above which a pixel is redrawn (per channel, 0-255). Hides video noise. */
         private const val TOLERANCE = 6
+        const val TRANSPARENT = 255
+
+        /** For each 15-bit color, the palette index closest to it. */
+        private fun nearestLookup(palette: IntArray): IntArray = IntArray(32768) { k ->
+            val r = ((k shr 10) and 31) * 8 + 4
+            val g = ((k shr 5) and 31) * 8 + 4
+            val b = (k and 31) * 8 + 4
+            var best = 0; var bestD = Int.MAX_VALUE
+            for (i in palette.indices) {
+                val c = palette[i]
+                val dr = ((c shr 16) and 0xFF) - r; val dg = ((c shr 8) and 0xFF) - g; val db = (c and 0xFF) - b
+                val d = 2 * dr * dr + 4 * dg * dg + 3 * db * db // eyes are most sensitive to green
+                if (d < bestD) { bestD = d; best = i }
+            }
+            best
+        }
 
         private fun key(c: Int) = ((c shr 9) and 0x7C00) or ((c shr 6) and 0x3E0) or ((c shr 3) and 0x1F)
 

@@ -75,6 +75,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
@@ -118,6 +126,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.SnackbarData
 import androidx.compose.material3.ButtonDefaults
@@ -239,10 +248,11 @@ fun GifFixerScreen(vm: MainViewModel) {
     val ctx = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     var showHistory by rememberSaveable { mutableStateOf(false) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
     var hasAccess by remember { mutableStateOf(hasReadAccess(ctx)) }
-    val pager = rememberPagerState(pageCount = { 3 })
+    val pager = rememberPagerState(pageCount = { 2 })
     val scope = rememberCoroutineScope()
-    LaunchedEffect(state.showFound) { if (state.showFound > 0) { showHistory = false; pager.scrollToPage(0) } }
+    LaunchedEffect(state.showFound) { if (state.showFound > 0) { showHistory = false; showSettings = false; pager.scrollToPage(0) } }
 
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -374,6 +384,7 @@ fun GifFixerScreen(vm: MainViewModel) {
                         Icon(Icons.Filled.Refresh, contentDescription = "Rescan")
                     }
                 }
+                IconButton(onClick = { showSettings = true }) { Icon(Icons.Filled.Settings, contentDescription = "Settings") }
                 IconButton(onClick = { showHistory = true }) { Icon(HistoryIcon, contentDescription = "History") }
             })
         },
@@ -418,17 +429,14 @@ fun GifFixerScreen(vm: MainViewModel) {
                         text = { Text("Found (${state.toFix.size})") })
                     Tab(selected = pager.currentPage == 1, onClick = { scope.launch { pager.animateScrollToPage(1) } },
                         text = { Text("Fixed (${state.fixedTab.count { it.ok }})") })
-                    Tab(selected = pager.currentPage == 2, onClick = { scope.launch { pager.animateScrollToPage(2) } },
-                        text = { Text("Settings") })
                 }
                 // Swipe left/right between the tabs.
                 HorizontalPager(pager, Modifier.weight(1f).fillMaxWidth(), verticalAlignment = Alignment.Top) { page ->
                     when (page) {
                         0 -> ToFixList(state, vm, onOpen = { openMedia(ctx, it.uri, it.isVideo) },
                             onFix = { item, saveAs -> askToFix(listOf(item), saveAs) }, onTrash = vm::requestTrash)
-                        1 -> FixedList(state.fixedTab, state.gone, onOpen = { openMedia(ctx, Uri.parse(it.uri), it.isVideoFile) },
+                        else -> FixedList(state.fixedTab, state.gone, onOpen = { openMedia(ctx, Uri.parse(it.uri), it.isVideoFile) },
                             onClear = vm::clearFixedTab, since = state.fixedSince)
-                        else -> SettingsPage(state, onAlerts = ::setAlerts, onFormat = vm::setTwitterFormat)
                     }
                 }
             }
@@ -464,6 +472,15 @@ fun GifFixerScreen(vm: MainViewModel) {
             },
             dismissButton = { TextButton(onClick = { chooseForAll = null }) { Text("Cancel") } },
         )
+    }
+
+    BackHandler(enabled = showSettings) { showSettings = false }
+    AnimatedVisibility(
+        visible = showSettings,
+        enter = slideInHorizontally(tween(300)) { it },
+        exit = slideOutHorizontally(tween(250)) { it },
+    ) {
+        SettingsScreen(state, onBack = { showSettings = false }, onAlerts = ::setAlerts, onFormat = vm::setTwitterFormat)
     }
 
     BackHandler(enabled = showHistory) { showHistory = false }
@@ -722,6 +739,10 @@ private fun ToFixList(
 ) {
     // "Choose each time": the row whose Fix button was tapped shows "Save as: GIF / MP4".
     var choosing by rememberSaveable { mutableStateOf<String?>(null) }
+    BackHandler(enabled = choosing != null) { choosing = null } // back puts the Fix button back
+    // Tapping anywhere outside that row also puts the Fix button back.
+    var chosenBounds by remember { mutableStateOf<Rect?>(null) }
+    var listOrigin by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
     val ctx = LocalContext.current
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -738,7 +759,19 @@ private fun ToFixList(
     KeepAddedInView(list, state.toFix.map { it.uri.toString() })
     val newColor = Color(0xFF2E9E4F)
     // Clipped so the "X new" pill slides away behind the tabs instead of over them.
-    Box(Modifier.fillMaxSize().clipToBounds()) {
+    Box(
+        Modifier.fillMaxSize().clipToBounds()
+            .onGloballyPositioned { listOrigin = it.positionInRoot() }
+            .pointerInput(choosing) {
+                if (choosing == null) return@pointerInput
+                awaitEachGesture {
+                    // Watches taps without taking them, so a tap on another row's Fix still works.
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    val inside = chosenBounds?.contains(down.position + listOrigin) ?: false
+                    if (!inside) choosing = null
+                }
+            }
+    ) {
     LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(vertical = 8.dp)) {
         if (state.toFix.isEmpty()) {
             item(key = "empty") {
@@ -758,7 +791,8 @@ private fun ToFixList(
                 if (key in newUris) 1f else 0f, tween(2500, delayMillis = 800), label = "new",
             )
             MediaRow(
-                modifier = Modifier.rowAnimation(this),
+                modifier = Modifier.rowAnimation(this)
+                    .onGloballyPositioned { if (choosing == key) chosenBounds = it.boundsInRoot() },
                 highlight = newColor.copy(alpha = 0.28f * tint),
                 model = item.uri,
                 title = item.name,
@@ -774,20 +808,19 @@ private fun ToFixList(
                         Icon(Icons.Outlined.Delete, contentDescription = "Move to trash",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    FilledTonalButton(
-                        onClick = {
-                            if (item.isVideo && state.twitterFormat == TwitterFormat.ASK) {
-                                choosing = if (choosing == key) null else key
-                            } else onFix(item, null)
-                        },
-                        enabled = !state.fixing,
-                    ) { Text("Fix") }
-                },
-                below = if (choosing == key) {
-                    {
-                        SaveAsChoice(enabled = !state.fixing) { choosing = null; onFix(item, it) }
+                    // Same width either way, so the file's details never move.
+                    Box(Modifier.width(FIX_SLOT), contentAlignment = Alignment.Center) {
+                        if (choosing == key) {
+                            SaveAsChoice(enabled = !state.fixing) { choosing = null; onFix(item, it) }
+                        } else FilledTonalButton(
+                            onClick = {
+                                if (item.isVideo && state.twitterFormat == TwitterFormat.ASK) choosing = key
+                                else onFix(item, null)
+                            },
+                            enabled = !state.fixing,
+                        ) { Text("Fix") }
                     }
-                } else null,
+                },
             )
         }
     }
@@ -910,8 +943,6 @@ private fun MediaRow(
     missing: Boolean = false,
     /** Row background (green for new items). */
     highlight: Color = Color.Transparent,
-    /** Shown under the row, right-aligned (e.g. the "Save as" choice). */
-    below: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     var fitted by rememberSaveable { mutableStateOf(false) }
@@ -977,29 +1008,48 @@ private fun MediaRow(
         }
         trailing?.invoke()
     }
-    if (below != null) {
-        Box(Modifier.fillMaxWidth().background(highlight).padding(end = 16.dp, bottom = 8.dp), contentAlignment = Alignment.CenterEnd) {
-            below()
-        }
-    }
     HorizontalDivider(Modifier.padding(start = 92.dp))
     }
 }
 
-/** "Save as:" with a GIF and an MP4 button, under a row whose Fix was tapped. */
+/** Width of the Fix button's spot, shared by the Save as choice. */
+private val FIX_SLOT = 72.dp
+
+/** "Save as:" over thin GIF and MP4 buttons stacked in the Fix button's spot once it's tapped. */
 @Composable
 private fun SaveAsChoice(enabled: Boolean, onPick: (SaveAs) -> Unit) {
-    Column(horizontalAlignment = Alignment.End) {
-        Text("Save as:", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { onPick(SaveAs.GIF) }, enabled = enabled) { Text("GIF") }
-            OutlinedButton(onClick = { onPick(SaveAs.MP4) }, enabled = enabled) { Text("MP4") }
+    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text("Save as:", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        listOf(SaveAs.GIF to "GIF", SaveAs.MP4 to "MP4").forEach { (format, label) ->
+            FilledTonalButton(
+                onClick = { onPick(format) }, enabled = enabled,
+                contentPadding = PaddingValues(0.dp),
+                modifier = Modifier.fillMaxWidth().height(26.dp),
+            ) { Text(label, style = MaterialTheme.typography.labelMedium) }
         }
     }
 }
 
+/** Opened from the gear in the top bar. */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SettingsPage(state: UiState, onAlerts: (Boolean) -> Unit, onFormat: (TwitterFormat) -> Unit) {
+private fun SettingsScreen(state: UiState, onBack: () -> Unit, onAlerts: (Boolean) -> Unit, onFormat: (TwitterFormat) -> Unit) {
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Settings") },
+                navigationIcon = {
+                    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
+                },
+            )
+        },
+    ) { pad ->
+        Box(Modifier.padding(pad)) { SettingsList(state, onAlerts, onFormat) }
+    }
+}
+
+@Composable
+private fun SettingsList(state: UiState, onAlerts: (Boolean) -> Unit, onFormat: (TwitterFormat) -> Unit) {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp)) {
         item {
             Row(
@@ -1030,8 +1080,8 @@ private fun SettingsPage(state: UiState, onAlerts: (Boolean) -> Unit, onFormat: 
             )
         }
         val options = listOf(
-            Triple(TwitterFormat.GIF, "GIF", "Loops in the gallery. Larger file."),
-            Triple(TwitterFormat.MP4, "MP4", "Smaller file. Plays as a video."),
+            Triple(TwitterFormat.GIF, "GIF", "Loops in the gallery. Larger file size."),
+            Triple(TwitterFormat.MP4, "MP4", "Smaller file size. Plays as a video."),
             Triple(TwitterFormat.ASK, "Choose each time", "Pick GIF or MP4 when you tap Fix."),
         )
         items(options, key = { it.first.name }) { (format, title, detail) ->

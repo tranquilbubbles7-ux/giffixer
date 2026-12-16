@@ -24,27 +24,28 @@ object GifMaker {
             fun delay(i: Int) = ((i + 1L) * totalCs / count - i.toLong() * totalCs / count).toInt()
 
             val params = MediaMetadataRetriever.BitmapParams().apply { preferredConfig = Bitmap.Config.ARGB_8888 }
-            gif.outputStream().buffered().use { out ->
-                var encoder: GifEncoder? = null
-                var pixels = IntArray(0)
+            val first = r.getFrameAtIndex(0, params) ?: error("Couldn't read the frames")
+            val w = first.width
+            val h = first.height
+            first.recycle()
+            val pixels = IntArray(w * h)
+            // Decoded twice (palette, then encoding), a batch at a time.
+            val forEachFrame: ((Int, IntArray) -> Unit) -> Unit = { use ->
                 var i = 0
                 while (i < count) {
                     val n = minOf(BATCH, count - i)
                     val frames = r.getFramesAtIndex(i, n, params)
                     check(frames.size == n) { "Couldn't read the frames" }
                     for (bmp in frames) {
-                        val enc = encoder ?: GifEncoder(out, bmp.width, bmp.height).also {
-                            encoder = it
-                            pixels = IntArray(bmp.width * bmp.height)
-                        }
-                        bmp.getPixels(pixels, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+                        check(bmp.width == w && bmp.height == h) { "Frames change size" }
+                        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
                         bmp.recycle()
-                        enc.addFrame(pixels, delay(i))
+                        use(i, pixels)
                         i++
                     }
                 }
-                encoder!!.finish()
             }
+            gif.outputStream().buffered().use { out -> GifMakerCore.encode(out, w, h, forEachFrame, ::delay) }
         } finally {
             runCatching { r.release() }
         }

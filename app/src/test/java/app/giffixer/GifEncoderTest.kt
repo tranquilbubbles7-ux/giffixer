@@ -59,11 +59,15 @@ class GifEncoderTest {
         return (root.getElementsByTagName(node).item(0) as Element).getAttribute(name)
     }
 
+    private fun encode(vararg frames: Pair<IntArray, Int>): ByteArray {
+        val out = ByteArrayOutputStream()
+        GifMakerCore.encode(out, w, h, { use -> frames.forEachIndexed { i, f -> use(i, f.first) } }, { frames[it].second })
+        return out.toByteArray()
+    }
+
     @Test fun firstFrameIsExact() {
         val frame = noisyFrame(1)
-        val out = ByteArrayOutputStream()
-        GifEncoder(out, w, h).apply { addFrame(frame, 4); finish() }
-        val (images, _) = decode(out.toByteArray())
+        val (images, _) = decode(encode(frame to 4))
         assertEquals(1, images.size)
         for (y in 0 until h) for (x in 0 until w) {
             assertEquals("pixel $x,$y", frame[y * w + x] and 0xFFFFFF, images[0].getRGB(x, y) and 0xFFFFFF)
@@ -74,14 +78,8 @@ class GifEncoderTest {
         val a = noisyFrame(2)
         val b = a.copyOf()
         for (y in 40 until 50) for (x in 30 until 60) b[y * w + x] = 0xFFFFFFFF.toInt()
-        val out = ByteArrayOutputStream()
-        GifEncoder(out, w, h).apply {
-            addFrame(a, 3)
-            addFrame(a.copyOf(), 4) // no change: frame 1 shows 3 + 4
-            addFrame(b, 3)
-            finish()
-        }
-        val (images, meta) = decode(out.toByteArray())
+        // The middle frame changes nothing, so frame 1 shows 3 + 4.
+        val (images, meta) = decode(encode(a to 3, a.copyOf() to 4, b to 3))
         assertEquals(2, images.size)
         assertEquals("7", attr(meta[0], "GraphicControlExtension", "delayTime"))
         assertEquals("3", attr(meta[1], "GraphicControlExtension", "delayTime"))
@@ -92,11 +90,21 @@ class GifEncoderTest {
         assertEquals(0xFFFFFF, images[1].getRGB(0, 0) and 0xFFFFFF)
     }
 
+    /** The 1.2.0 bug: frames with few colors drew unchanged pixels black. */
+    @Test fun unchangedPixelsKeepTheirColor() {
+        val a = noisyFrame(3)
+        val b = a.copyOf()
+        for (y in 0 until 10) for (x in 0 until 10) b[y * w + x] = 0xFF00FF00.toInt()
+        val (images, _) = decode(encode(a to 4, b to 4))
+        // Java's reader returns each frame's own area: frame 1 is the 10x10 changed box only,
+        // with nothing transparent in it, and frame 0 still holds the rest.
+        assertEquals(10, images[1].width)
+        for (y in 0 until 10) for (x in 0 until 10) assertEquals(0x00FF00, images[1].getRGB(x, y) and 0xFFFFFF)
+    }
+
     @Test fun manyColorsAreReducedTo255() {
         val frame = IntArray(w * h) { (0xFF shl 24) or ((it * 2654435761L).toInt() and 0xFFFFFF) }
-        val out = ByteArrayOutputStream()
-        GifEncoder(out, w, h).apply { addFrame(frame, 4); finish() }
-        val (images, _) = decode(out.toByteArray())
+        val (images, _) = decode(encode(frame to 4))
         val used = HashSet<Int>()
         for (y in 0 until h) for (x in 0 until w) used += images[0].getRGB(x, y)
         assert(used.size <= 255) { "used ${used.size} colors" }

@@ -128,7 +128,7 @@ object Fixer {
             } finally {
                 tmp.delete()
             }
-            keepModifiedDate(ctx, resultUri, item.dateModified)
+            keepDates(ctx, resultUri, item)
             after = GifScanner.queryOne(resolver, resultUri)
             if (saveAs == SaveAs.MP4 && (after?.durationMs ?: 0) <= 0) problem = "Gallery still shows 0:00"
         } catch (e: Exception) {
@@ -143,7 +143,8 @@ object Fixer {
             galleryDate = item.galleryDateMillis,
             fixedAt = System.currentTimeMillis(),
             ok = problem == null,
-            datesKept = after != null && after.dateModified == item.dateModified,
+            datesKept = after != null && after.dateModified == item.dateModified &&
+                after.galleryDateMillis / 1000 == item.galleryDateMillis / 1000,
             error = problem,
             kind = Kind.BROKEN_VIDEO,
             source = item.source,
@@ -152,19 +153,35 @@ object Fixer {
         )
     }
 
-    /** A new GIF in the same folder (Pictures/… if the video was in Movies/…, where pictures can't go). */
+    /**
+     * A new GIF in the same folder as the video. Android takes pictures only in DCIM/ and Pictures/
+     * (pictures collection) and Download/ (downloads collection); for any other folder, such as
+     * Movies/, it goes in Pictures/ under the same subfolders.
+     */
     private fun saveGifNextTo(resolver: ContentResolver, item: MediaItem, gif: File): Uri {
         val parts = item.relativePath.split('/').filter { it.isNotBlank() }
-        val folder = if (parts.firstOrNull() in listOf("DCIM", "Pictures")) parts
-        else listOf("Pictures") + parts.drop(1)
-        val values = ContentValues().apply {
-            put(MediaColumns.DISPLAY_NAME, item.name.substringBeforeLast('.', item.name) + ".gif")
-            put(MediaColumns.MIME_TYPE, "image/gif")
-            put(MediaColumns.RELATIVE_PATH, folder.joinToString("/") + "/")
-            put(MediaColumns.IS_PENDING, 1)
+        val top = parts.firstOrNull() ?: ""
+        val images = MediaStore.Images.Media.getContentUri(item.volume)
+        val pictures = images to (listOf("Pictures") + parts.drop(1))
+        val places = when {
+            top.equals("DCIM", true) || top.equals("Pictures", true) -> listOf(images to parts, pictures)
+            top.equals("Download", true) -> listOf(MediaStore.Downloads.getContentUri(item.volume) to parts, pictures)
+            else -> listOf(pictures)
         }
-        val uri = resolver.insert(MediaStore.Images.Media.getContentUri(item.volume), values)
-            ?: error("Couldn't create the GIF")
+        val name = item.name.substringBeforeLast('.', item.name) + ".gif"
+        var uri: Uri? = null
+        for ((collection, folder) in places) {
+            val values = ContentValues().apply {
+                put(MediaColumns.DISPLAY_NAME, name)
+                put(MediaColumns.MIME_TYPE, "image/gif")
+                put(MediaColumns.RELATIVE_PATH, folder.joinToString("/") + "/")
+                put(MediaColumns.DATE_TAKEN, item.galleryDateMillis) // the time the gallery shows
+                put(MediaColumns.IS_PENDING, 1)
+            }
+            uri = runCatching { resolver.insert(collection, values) }.getOrNull()
+            if (uri != null) break
+        }
+        uri ?: error("Couldn't create the GIF")
         try {
             resolver.openOutputStream(uri)?.use { out -> gif.inputStream().use { it.copyTo(out) } }
                 ?: error("Couldn't write the GIF")
@@ -182,13 +199,18 @@ object Fixer {
     }.getOrDefault(false)
 
     /**
-     * Writing a file sets its modified date to now, which moves it to the top of the gallery.
-     * Sets it back on the file itself, then has Android read the file again.
+     * Writing a file sets its modified date to now, which moves it in the gallery. Sets it back
+     * on the file itself and has Android read the file again; then sets the date taken (the time
+     * the gallery shows) if reading the file cleared it.
      */
-    private fun keepModifiedDate(ctx: Context, uri: Uri, modifiedSec: Long) {
+    private fun keepDates(ctx: Context, uri: Uri, item: MediaItem) {
         val path = dataPath(ctx, uri) ?: return
-        runCatching { File(path).setLastModified(modifiedSec * 1000) }
+        runCatching { File(path).setLastModified(item.dateModified * 1000) }
         rescan(ctx, path)
+        val now = GifScanner.queryOne(ctx.contentResolver, uri) ?: return
+        if (now.dateTaken?.div(1000) != item.galleryDateMillis / 1000) runCatching {
+            ctx.contentResolver.update(uri, ContentValues().apply { put(MediaColumns.DATE_TAKEN, item.galleryDateMillis) }, null, null)
+        }
     }
 
     /** Length in ms as Android's media scanner would read it; 0 if it can't. */
