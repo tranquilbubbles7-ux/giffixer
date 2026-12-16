@@ -77,12 +77,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.viewinterop.AndroidView
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
+import android.media.MediaPlayer
+import android.view.TextureView
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
@@ -172,7 +175,7 @@ private fun readPermissions() =
     if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
     else arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
 
-/** Needed (with media management) for Android to skip its "Allow…?" prompt. Comes with photo access, no dialog. */
+/** Needed (with media management) for Android to skip its "Allowâ€¦?" prompt. Comes with photo access, no dialog. */
 private fun hasMediaLocation(ctx: Context) =
     ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_MEDIA_LOCATION) ==
         PackageManager.PERMISSION_GRANTED
@@ -288,7 +291,7 @@ fun GifFixerScreen(vm: MainViewModel) {
         if (r == SnackbarResult.ActionPerformed) vm.undoTrash(item)
     }
 
-    // Android's "Allow GIF Fixer to modify…?" prompt can be skipped once media management is on.
+    // Android's "Allow GIF Fixer to modifyâ€¦?" prompt can be skipped once media management is on.
     var canManageMedia by remember { mutableStateOf(MediaAccess.canManage(ctx)) }
     var offerManageMedia by remember { mutableStateOf(false) }
     var afterManageMedia by remember { mutableStateOf<(() -> Unit)?>(null) }
@@ -399,7 +402,7 @@ fun GifFixerScreen(vm: MainViewModel) {
                             .padding(horizontal = 16.dp, vertical = 8.dp).height(42.dp),
                     ) {
                         val n = state.toFix.size
-                        Text(if (state.fixing) "Fixing…" else "Fix all $n ${noun(state.toFix.map { it.kind })}")
+                        Text(if (state.fixing) "Fixingâ€¦" else "Fix all $n ${noun(state.toFix.map { it.kind })}")
                     }
                 }
             }
@@ -436,7 +439,9 @@ fun GifFixerScreen(vm: MainViewModel) {
                         0 -> ToFixList(state, vm, onOpen = { openMedia(ctx, it.uri, it.isVideo) },
                             onFix = { item, saveAs -> askToFix(listOf(item), saveAs) }, onTrash = vm::requestTrash)
                         else -> FixedList(state.fixedTab, state.gone, onOpen = { openMedia(ctx, Uri.parse(it.uri), it.isVideoFile) },
-                            onClear = vm::clearFixedTab, since = state.fixedSince)
+                            onClear = vm::clearFixedTab, since = state.fixedSince,
+                            onUndo = if (state.undoEnabled) vm::requestUndo else null,
+                            undoBusy = state.fixing || state.undoing != null)
                     }
                 }
             }
@@ -480,7 +485,8 @@ fun GifFixerScreen(vm: MainViewModel) {
         enter = slideInHorizontally(tween(300)) { it },
         exit = slideOutHorizontally(tween(250)) { it },
     ) {
-        SettingsScreen(state, onBack = { showSettings = false }, onAlerts = ::setAlerts, onFormat = vm::setTwitterFormat)
+        SettingsScreen(state, onBack = { showSettings = false }, onAlerts = ::setAlerts, onFormat = vm::setTwitterFormat,
+            onUndo = vm::setUndoEnabled)
     }
 
     BackHandler(enabled = showHistory) { showHistory = false }
@@ -622,8 +628,8 @@ private fun StatusHeader(state: UiState) {
     val progress by animateFloatAsState(target, tween(if (target == 0f) 0 else 600), label = "scan")
     val scan = when {
         // Counts only when the scan is slow enough to read them (e.g. the first one).
-        state.scanning && state.slowScan && state.total > 0 -> "Checking ${state.checked} of ${state.total} files…"
-        state.scanning -> "Scanning…"
+        state.scanning && state.slowScan && state.total > 0 -> "Checking ${state.checked} of ${state.total} filesâ€¦"
+        state.scanning -> "Scanningâ€¦"
         state.scannedOnce -> {
             val j = state.jpgsChecked
             val v = state.videosChecked
@@ -741,8 +747,10 @@ private fun ToFixList(
     var choosing by rememberSaveable { mutableStateOf<String?>(null) }
     BackHandler(enabled = choosing != null) { choosing = null } // back puts the Fix button back
     // Tapping anywhere outside that row also puts the Fix button back.
-    var chosenBounds by remember { mutableStateOf<Rect?>(null) }
-    var listOrigin by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+    // Each row's place on screen is looked up when the tap lands. (A row only reports its place
+    // when it moves, so it's kept for every row, not just the one being chosen for.)
+    val rowPlaces = remember { HashMap<String, LayoutCoordinates>() }
+    var listPlace by remember { mutableStateOf<LayoutCoordinates?>(null) }
     val ctx = LocalContext.current
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -761,13 +769,15 @@ private fun ToFixList(
     // Clipped so the "X new" pill slides away behind the tabs instead of over them.
     Box(
         Modifier.fillMaxSize().clipToBounds()
-            .onGloballyPositioned { listOrigin = it.positionInRoot() }
+            .onGloballyPositioned { listPlace = it }
             .pointerInput(choosing) {
-                if (choosing == null) return@pointerInput
+                val chosen = choosing ?: return@pointerInput
                 awaitEachGesture {
                     // Watches taps without taking them, so a tap on another row's Fix still works.
                     val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                    val inside = chosenBounds?.contains(down.position + listOrigin) ?: false
+                    val row = rowPlaces[chosen]?.takeIf { it.isAttached }
+                    val box = listPlace?.takeIf { it.isAttached }
+                    val inside = row != null && box != null && box.localBoundingBoxOf(row).contains(down.position)
                     if (!inside) choosing = null
                 }
             }
@@ -778,7 +788,7 @@ private fun ToFixList(
                 EmptyNote(
                     modifier = Modifier.emptyAnimation(this),
                     text = when {
-                        state.scanning -> "Scanning…"
+                        state.scanning -> "Scanningâ€¦"
                         state.scannedOnce -> "Nothing to fix"
                         else -> ""
                     }
@@ -792,15 +802,15 @@ private fun ToFixList(
             )
             MediaRow(
                 modifier = Modifier.rowAnimation(this)
-                    .onGloballyPositioned { if (choosing == key) chosenBounds = it.boundsInRoot() },
+                    .onGloballyPositioned { rowPlaces[key] = it },
                 highlight = newColor.copy(alpha = 0.28f * tint),
                 model = item.uri,
                 title = item.name,
                 source = item.source,
                 problem = item.kind.label,
                 lines = listOf(
-                    item.folderLabel,
-                    "${Formatter.formatShortFileSize(ctx, item.size)} · ${dateFmt.format(Date(item.galleryDateMillis))}",
+                    folderText(item.folderLabel),
+                    "${Formatter.formatShortFileSize(ctx, item.size)} Â· ${dateFmt.format(Date(item.galleryDateMillis))}",
                 ),
                 onClick = { onOpen(item) },
                 trailing = {
@@ -859,6 +869,9 @@ private fun FixedList(
     onRemove: ((FixRecord) -> Unit)? = null,
     /** Fixed tab: when it was last cleared (0 = never), for the summary line. */
     since: Long = 0,
+    /** Fixed tab with Undo turned on in Settings: an Undo button where Fix was. */
+    onUndo: ((FixRecord) -> Unit)? = null,
+    undoBusy: Boolean = false,
 ) {
     val ctx = LocalContext.current
     val list = rememberLazyListState()
@@ -902,8 +915,8 @@ private fun FixedList(
                 source = r.sourceLabel,
                 problem = r.kind.label,
                 lines = listOf(
-                    r.folderLabel,
-                    "${Formatter.formatShortFileSize(ctx, r.size)} · ${dateFmt.format(Date(r.galleryDate))}",
+                    folderText(r.folderLabel),
+                    "${Formatter.formatShortFileSize(ctx, r.size)} Â· ${dateFmt.format(Date(r.galleryDate))}",
                     "${r.savedAsLabel?.let { "Saved as $it" } ?: "Fixed"} ${dateTimeFmt.format(Date(r.fixedAt))}",
                 ),
                 statusLine = status,
@@ -911,13 +924,25 @@ private fun FixedList(
                 onClick = { onOpen(r) },
                 thumbnailOpens = true,
                 missing = trashed != null,
-                trailing = onRemove?.let { remove ->
-                    {
-                        IconButton(onClick = { remove(r) }) {
-                            Icon(Icons.Filled.Close, contentDescription = "Remove from History",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                playVideo = r.isVideoFile && r.ok && trashed == null,
+                trailing = when {
+                    onRemove != null -> {
+                        {
+                            IconButton(onClick = { onRemove(r) }) {
+                                Icon(Icons.Filled.Close, contentDescription = "Remove from History",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
                         }
                     }
+                    onUndo != null && r.canUndo && trashed == null -> {
+                        {
+                            Box(Modifier.width(FIX_SLOT), contentAlignment = Alignment.Center) {
+                                FilledTonalButton(onClick = { onUndo(r) }, enabled = !undoBusy,
+                                    contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Undo") }
+                            }
+                        }
+                    }
+                    else -> null
                 },
             )
         }
@@ -943,6 +968,8 @@ private fun MediaRow(
     missing: Boolean = false,
     /** Row background (green for new items). */
     highlight: Color = Color.Transparent,
+    /** The file is a video: play it on a loop in the thumbnail. */
+    playVideo: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     var fitted by rememberSaveable { mutableStateOf(false) }
@@ -967,15 +994,21 @@ private fun MediaRow(
                     modifier = Modifier.size(28.dp),
                 )
             }
-        } else AsyncImage(
-            model = model,
-            contentDescription = if (thumbnailOpens) "Open" else null,
-            contentScale = ContentScale.Crop,
+        } else Box(
             // The gray shows when there's no picture to draw (a video Android can't read yet).
-            modifier = Modifier.size(64.dp).clip(RoundedCornerShape(8.dp))
+            Modifier.size(64.dp).clip(RoundedCornerShape(8.dp))
                 .background(MaterialTheme.colorScheme.surfaceVariant)
                 .then(if (thumbnailOpens) Modifier.clickable(onClick = onClick) else Modifier),
-        )
+        ) {
+            AsyncImage(
+                model = model,
+                contentDescription = if (thumbnailOpens) "Open" else null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+            // Drawn over the still picture once it starts.
+            if (playVideo && model is Uri) LoopingVideo(model, Modifier.fillMaxSize())
+        }
         Spacer(Modifier.width(12.dp))
         Column(
             Modifier.weight(1f).then(
@@ -988,7 +1021,8 @@ private fun MediaRow(
             if (source != null || problem != null) {
                 Row(Modifier.padding(vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     source?.let {
-                        Tag(it, MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
+                        val (container, content) = sourceColors(it)
+                        Tag(it, container, content)
                     }
                     problem?.let {
                         Tag(it, MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1018,14 +1052,14 @@ private val FIX_SLOT = 72.dp
 /** "Save as:" over thin GIF and MP4 buttons stacked in the Fix button's spot once it's tapped. */
 @Composable
 private fun SaveAsChoice(enabled: Boolean, onPick: (SaveAs) -> Unit) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text("Save as:", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         listOf(SaveAs.GIF to "GIF", SaveAs.MP4 to "MP4").forEach { (format, label) ->
             FilledTonalButton(
                 onClick = { onPick(format) }, enabled = enabled,
                 contentPadding = PaddingValues(0.dp),
-                modifier = Modifier.fillMaxWidth().height(26.dp),
-            ) { Text(label, style = MaterialTheme.typography.labelMedium) }
+                modifier = Modifier.fillMaxWidth().height(34.dp),
+            ) { Text(label) }
         }
     }
 }
@@ -1033,7 +1067,10 @@ private fun SaveAsChoice(enabled: Boolean, onPick: (SaveAs) -> Unit) {
 /** Opened from the gear in the top bar. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SettingsScreen(state: UiState, onBack: () -> Unit, onAlerts: (Boolean) -> Unit, onFormat: (TwitterFormat) -> Unit) {
+private fun SettingsScreen(
+    state: UiState, onBack: () -> Unit, onAlerts: (Boolean) -> Unit, onFormat: (TwitterFormat) -> Unit,
+    onUndo: (Boolean) -> Unit,
+) {
     Scaffold(
         topBar = {
             TopAppBar(
@@ -1044,31 +1081,39 @@ private fun SettingsScreen(state: UiState, onBack: () -> Unit, onAlerts: (Boolea
             )
         },
     ) { pad ->
-        Box(Modifier.padding(pad)) { SettingsList(state, onAlerts, onFormat) }
+        Box(Modifier.padding(pad)) { SettingsList(state, onAlerts, onFormat, onUndo) }
     }
 }
 
 @Composable
-private fun SettingsList(state: UiState, onAlerts: (Boolean) -> Unit, onFormat: (TwitterFormat) -> Unit) {
+private fun SwitchSetting(title: String, detail: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clickable { onChange(!checked) }
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Spacer(Modifier.width(12.dp))
+        Switch(checked = checked, onCheckedChange = onChange)
+    }
+}
+
+@Composable
+private fun SettingsList(
+    state: UiState, onAlerts: (Boolean) -> Unit, onFormat: (TwitterFormat) -> Unit, onUndo: (Boolean) -> Unit,
+) {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp)) {
         item {
-            Row(
-                Modifier.fillMaxWidth().clickable { onAlerts(!state.watchEnabled) }
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("Save alerts", style = MaterialTheme.typography.bodyLarge)
-                    Text(
-                        if (state.watchEnabled && state.lastCheck > 0) "Notify when a broken GIF is saved. Last checked ${lastCheckFmt(state.lastCheck)}"
-                        else "Notify when a broken GIF is saved",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Spacer(Modifier.width(12.dp))
-                Switch(checked = state.watchEnabled, onCheckedChange = onAlerts)
-            }
+            SwitchSetting(
+                "Save alerts",
+                if (state.watchEnabled && state.lastCheck > 0) "Notify when a broken GIF is saved. Last checked ${lastCheckFmt(state.lastCheck)}"
+                else "Notify when a broken GIF is saved",
+                state.watchEnabled, onAlerts,
+            )
+            SwitchSetting("Undo button", "Show Undo on fixed GIFs to put them back as they were.", state.undoEnabled, onUndo)
             HorizontalDivider()
         }
         item {
@@ -1098,6 +1143,71 @@ private fun SettingsList(state: UiState, onAlerts: (Boolean) -> Unit, onFormat: 
         }
     }
 }
+
+/**
+ * A muted video playing on a loop, cropped to fill. The player is released when the row
+ * scrolls away (its surface goes with it). Shows nothing until the first frame is ready.
+ */
+@Composable
+private fun LoopingVideo(uri: Uri, modifier: Modifier) {
+    AndroidView(modifier = modifier, factory = { c ->
+        TextureView(c).apply {
+            alpha = 0f
+            var player: MediaPlayer? = null
+            fun fill(vw: Int, vh: Int) {
+                if (vw <= 0 || vh <= 0 || width <= 0 || height <= 0) return
+                val s = maxOf(width / vw.toFloat(), height / vh.toFloat())
+                setTransform(Matrix().apply { setScale(vw * s / width, vh * s / height, width / 2f, height / 2f) })
+            }
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                    player = runCatching {
+                        MediaPlayer().apply {
+                            setDataSource(c, uri)
+                            setSurface(android.view.Surface(st))
+                            isLooping = true
+                            setVolume(0f, 0f)
+                            setOnVideoSizeChangedListener { _, vw, vh -> fill(vw, vh) }
+                            setOnInfoListener { _, what, _ ->
+                                if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) alpha = 1f
+                                false
+                            }
+                            setOnErrorListener { _, _, _ -> true } // keep the still picture
+                            setOnPreparedListener { it.start() }
+                            prepareAsync()
+                        }
+                    }.getOrNull()
+                }
+
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                    player?.let { runCatching { fill(it.videoWidth, it.videoHeight) } }
+                }
+
+                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                    player?.release()
+                    player = null
+                    return true
+                }
+
+                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+            }
+        }
+    })
+}
+
+/** Label colors (background, text): Twitter blue, Reddit orange, Other a gray darker than the problem label. */
+@Composable
+private fun sourceColors(source: String): Pair<Color, Color> {
+    val dark = isSystemInDarkTheme()
+    return when (source) {
+        Sources.TWITTER -> if (dark) Color(0xFF0E3A5E) to Color(0xFFBFE0FB) else Color(0xFFD3E9FC) to Color(0xFF0B4F85)
+        Sources.REDDIT -> if (dark) Color(0xFF5C2408) to Color(0xFFFFCDB5) else Color(0xFFFFDCCC) to Color(0xFF8F2C00)
+        else -> MaterialTheme.colorScheme.onSurface.copy(alpha = if (dark) 0.28f else 0.2f) to MaterialTheme.colorScheme.onSurface
+    }
+}
+
+/** A folder with a "/" at the end, so it reads as a folder. */
+private fun folderText(folder: String) = if (folder.endsWith("/") || folder == "Main folder") folder else "$folder/"
 
 /** Small rounded label, e.g. the app a file came from. */
 @Composable
@@ -1162,11 +1272,11 @@ private fun UpdateBanner(u: UpdateChecker.Update, onDismiss: () -> Unit) {
 
     fun start() {
         progress = 0f
-        status = "Downloading…"
+        status = "Downloadingâ€¦"
         scope.launch {
             try {
                 UpdateInstaller.downloadAndInstall(context, u.downloadUrl) { p -> progress = p }
-                status = "Installing…"
+                status = "Installingâ€¦"
             } catch (e: Exception) {
                 status = "Update failed: ${e.message}"
             }

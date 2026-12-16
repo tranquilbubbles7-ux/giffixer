@@ -74,39 +74,34 @@ class GifEncoderTest {
         }
     }
 
-    @Test fun onlyTheChangedAreaIsRedrawnAndStillFramesAreMerged() {
+    /** Every frame is stored whole with its own delay, even when nothing changed. */
+    @Test fun everyFrameIsWhole() {
         val a = noisyFrame(2)
         val b = a.copyOf()
         for (y in 40 until 50) for (x in 30 until 60) b[y * w + x] = 0xFFFFFFFF.toInt()
-        // The middle frame changes nothing, so frame 1 shows 3 + 4.
-        val (images, meta) = decode(encode(a to 3, a.copyOf() to 4, b to 3))
-        assertEquals(2, images.size)
-        assertEquals("7", attr(meta[0], "GraphicControlExtension", "delayTime"))
-        assertEquals("3", attr(meta[1], "GraphicControlExtension", "delayTime"))
-        assertEquals("30", attr(meta[1], "ImageDescriptor", "imageLeftPosition"))
-        assertEquals("40", attr(meta[1], "ImageDescriptor", "imageTopPosition"))
-        assertEquals(30, images[1].width)
-        assertEquals(10, images[1].height)
-        assertEquals(0xFFFFFF, images[1].getRGB(0, 0) and 0xFFFFFF)
+        val (images, meta) = decode(encode(a to 3, a.copyOf() to 4, b to 5))
+        assertEquals(3, images.size)
+        listOf("3", "4", "5").forEachIndexed { i, d -> assertEquals(d, attr(meta[i], "GraphicControlExtension", "delayTime")) }
+        images.forEach { assertEquals(w, it.width); assertEquals(h, it.height) }
+        assertEquals(0xFFFFFF, images[2].getRGB(30, 40) and 0xFFFFFF)
+        assertEquals(a[0] and 0xFFFFFF, images[2].getRGB(0, 0) and 0xFFFFFF)
     }
 
-    /** The 1.2.0 bug: frames with few colors drew unchanged pixels black. */
-    @Test fun unchangedPixelsKeepTheirColor() {
+    /** Each frame picks its own colors: a frame with entirely new colors still comes out exact. */
+    @Test fun eachFrameHasItsOwnColors() {
         val a = noisyFrame(3)
-        val b = a.copyOf()
-        for (y in 0 until 10) for (x in 0 until 10) b[y * w + x] = 0xFF00FF00.toInt()
+        val b = IntArray(w * h) { i -> (0xFF shl 24) or (((i / w) % 16) shl 20) or (((i % w) % 16) shl 4) or 0x80 }
         val (images, _) = decode(encode(a to 4, b to 4))
-        // Java's reader returns each frame's own area: frame 1 is the 10x10 changed box only,
-        // with nothing transparent in it, and frame 0 still holds the rest.
-        assertEquals(10, images[1].width)
-        for (y in 0 until 10) for (x in 0 until 10) assertEquals(0x00FF00, images[1].getRGB(x, y) and 0xFFFFFF)
+        for (y in 0 until h) for (x in 0 until w) {
+            assertEquals("pixel $x,$y", b[y * w + x] and 0xFFFFFF, images[1].getRGB(x, y) and 0xFFFFFF)
+        }
     }
 
-    @Test fun manyColorsAreReducedTo255() {
+    @Test fun manyColorsAreReducedTo256() {
         val frame = IntArray(w * h) { (0xFF shl 24) or ((it * 2654435761L).toInt() and 0xFFFFFF) }
         val (images, _) = decode(encode(frame to 4))
         val used = HashSet<Int>()
         for (y in 0 until h) for (x in 0 until w) used += images[0].getRGB(x, y)
-        assert(used.size <= 255) { "used ${used.size} colors" }
+        assert(used.size <= 256) { "used ${used.size} colors" }
     }
 }

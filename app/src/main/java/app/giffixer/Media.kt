@@ -38,8 +38,8 @@ data class MediaItem(
     /** "Pictures/Reddit"; files on an SD card start with "SD card/". */
     val folderLabel: String get() = Sources.folderLabel(volume, relativePath)
 
-    /** "Twitter", "Reddit"… or null when the folder doesn't say. */
-    val source: String? get() = detectedSource ?: Sources.fromPath(relativePath)
+    /** "Twitter", "Reddit" or "Other". */
+    val source: String get() = Sources.label(detectedSource) ?: Sources.fromPath(relativePath)
 
     val isVideo: Boolean get() = kind == Kind.BROKEN_VIDEO
 
@@ -49,25 +49,25 @@ data class MediaItem(
     val cacheKey: String get() = "$volume:$id:$size:$dateModified"
 }
 
-/** Where a file came from, worked out from its folder. */
+/** Where a file came from: Twitter, Reddit or Other. */
 object Sources {
-    private val known = mapOf(
-        "twitter" to "Twitter", "x" to "Twitter", "reddit" to "Reddit", "instagram" to "Instagram",
-        "whatsapp" to "WhatsApp", "telegram" to "Telegram", "discord" to "Discord", "tumblr" to "Tumblr",
-        "facebook" to "Facebook", "messenger" to "Messenger", "snapchat" to "Snapchat", "tiktok" to "TikTok",
-        "pinterest" to "Pinterest", "bluesky" to "Bluesky",
-    )
-    private val generic = setOf(
-        "dcim", "pictures", "movies", "download", "downloads", "documents", "camera", "screenshots",
-        "images", "image", "video", "videos", "media", "android", "data", "files", "gifs", "gif",
-    )
+    const val TWITTER = "Twitter"
+    const val REDDIT = "Reddit"
+    const val OTHER = "Other"
 
-    fun fromPath(path: String): String? {
-        val parts = path.split('/').filter { it.isNotBlank() }
-        parts.asReversed().forEach { p -> known[p.lowercase()]?.let { return it } }
-        parts.lastOrNull { it.lowercase() !in generic && !it.startsWith("com.") }?.let { return it }
-        return if (parts.any { it.equals("Download", true) || it.equals("Downloads", true) }) "Downloads" else null
+    /** Twitter or Reddit if [text] (a folder, or a saved label) names one; null otherwise. */
+    fun label(text: String?): String? {
+        if (text == null) return null
+        val parts = text.lowercase().split('/', ' ', '_', '-', '.').filter { it.isNotBlank() }
+        return when {
+            parts.any { "twitter" in it || it == "x" } -> TWITTER
+            parts.any { "reddit" in it } -> REDDIT
+            else -> null
+        }
     }
+
+    /** From a folder such as "Download/TwitterDownloads". */
+    fun fromPath(path: String): String = label(path) ?: OTHER
 
     fun folderLabel(volume: String, relativePath: String): String {
         val parts = relativePath.split('/').filter { it.isNotBlank() }

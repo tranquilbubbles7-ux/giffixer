@@ -29,7 +29,7 @@ object GifMaker {
             val h = first.height
             first.recycle()
             val pixels = IntArray(w * h)
-            // Decoded twice (palette, then encoding), a batch at a time.
+            // Decoded a batch at a time.
             val forEachFrame: ((Int, IntArray) -> Unit) -> Unit = { use ->
                 var i = 0
                 while (i < count) {

@@ -4,13 +4,9 @@ import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 
 /**
- * Writes a looping animated GIF from video frames, one frame at a time (memory stays small).
- *
- * - One palette of up to 255 colors for the whole GIF ([Palette]), so a color looks the same in
- *   every frame. Index 255 is always the transparent one.
- * - Pixels that barely changed since the last frame are left transparent, and each frame is
- *   cropped to the area that changed. Video noise would otherwise redraw every pixel each frame.
- * - A frame that changes nothing adds its time to the previous one.
+ * Writes a looping animated GIF the standard way: every frame is stored whole, with its own
+ * palette of up to 256 colors picked from that frame (median cut), and no dithering.
+ * Nothing is skipped or left transparent, so each frame is as close to the video as a GIF allows.
  *
  * Pure Kotlin, no Android classes, so it can be tested on a PC.
  */
@@ -18,28 +14,20 @@ class GifEncoder(
     private val out: OutputStream,
     private val width: Int,
     private val height: Int,
-    private val palette: IntArray,
 ) {
-    /** Palette index shown at each pixel after the frames so far. */
-    private val shown = IntArray(width * height)
-    /** Nearest palette index for each 15-bit color. */
-    private val lookup = nearestLookup(palette)
-    private var frames = 0
-    private var pending: ByteArray? = null // image data of the last frame, waiting for its delay
-    private var pendingDelay = 0
-    private var pendingTransparent = false
+    /** Palette index for each 18-bit color in the current frame. */
+    private val nearest = IntArray(1 shl 18)
+    private val counts = IntArray(1 shl 18)
+    private val sumR = LongArray(1 shl 18)
+    private val sumG = LongArray(1 shl 18)
+    private val sumB = LongArray(1 shl 18)
 
     init {
         require(width in 1..65535 && height in 1..65535)
-        require(palette.size in 1..255)
         out.write("GIF89a".toByteArray(Charsets.US_ASCII))
         le16(width); le16(height)
-        out.write(0x80 or 0x70 or 7) // global color table of 256 entries, 8 bits of color resolution
+        out.write(0) // no global color table: each frame has its own
         out.write(0); out.write(0)
-        for (k in 0 until 256) {
-            val c = if (k < palette.size) palette[k] else 0
-            out.write((c shr 16) and 0xFF); out.write((c shr 8) and 0xFF); out.write(c and 0xFF)
-        }
         // Loop forever (NETSCAPE2.0 extension)
         out.write(byteArrayOf(0x21, 0xFF.toByte(), 11))
         out.write("NETSCAPE2.0".toByteArray(Charsets.US_ASCII))
@@ -49,103 +37,69 @@ class GifEncoder(
     /** [argb]: width*height pixels. [delayCs]: how long it shows, in 1/100 s. */
     fun addFrame(argb: IntArray, delayCs: Int) {
         require(argb.size == width * height)
-        val first = frames == 0
-        frames++
-        // New palette index per pixel, or TRANSPARENT where it still looks the same.
-        val idx = IntArray(argb.size)
-        var minX = width; var minY = height; var maxX = -1; var maxY = -1
-        for (y in 0 until height) {
-            val row = y * width
-            for (x in 0 until width) {
-                val i = row + x
-                val c = argb[i]
-                val ci = lookup[key(c)]
-                if (!first && (ci == shown[i] || !differs(c, palette[shown[i]]))) {
-                    idx[i] = TRANSPARENT
-                } else {
-                    idx[i] = ci
-                    if (x < minX) minX = x
-                    if (x > maxX) maxX = x
-                    if (y < minY) minY = y
-                    if (y > maxY) maxY = y
-                }
+        counts.fill(0); sumR.fill(0); sumG.fill(0); sumB.fill(0)
+        for (c in argb) {
+            val k = key18(c)
+            counts[k]++
+            sumR[k] += (c shr 16) and 0xFF; sumG[k] += (c shr 8) and 0xFF; sumB[k] += c and 0xFF
+        }
+        val palette = medianCut(counts, sumR, sumG, sumB, 256)
+        val used = (0 until (1 shl 18)).filter { counts[it] > 0 }.toIntArray()
+        // Each color is the average of its pixels; match it to the closest palette color, then
+        // move each palette color to the average of what it got. Two rounds of this sharpen it.
+        val mean = IntArray(used.size) { j ->
+            val k = used[j]; val n = counts[k]
+            (((sumR[k] / n).toInt()) shl 16) or (((sumG[k] / n).toInt()) shl 8) or (sumB[k] / n).toInt()
+        }
+        repeat(REFINE_ROUNDS + 1) { round ->
+            for (j in used.indices) nearest[used[j]] = closest(palette, mean[j])
+            if (round == REFINE_ROUNDS) return@repeat
+            val n = LongArray(palette.size); val r = LongArray(palette.size)
+            val g = LongArray(palette.size); val b = LongArray(palette.size)
+            for (k in used) {
+                val p = nearest[k]
+                n[p] += counts[k]; r[p] += sumR[k]; g[p] += sumG[k]; b[p] += sumB[k]
+            }
+            for (p in palette.indices) if (n[p] > 0) {
+                palette[p] = ((r[p] / n[p]).toInt() shl 16) or ((g[p] / n[p]).toInt() shl 8) or (b[p] / n[p]).toInt()
             }
         }
-        if (maxX < 0) { // nothing changed: show the previous frame longer
-            pendingDelay += delayCs
-            return
+        val idx = ByteArray(argb.size)
+        for (i in argb.indices) idx[i] = nearest[key18(argb[i])].toByte()
+        // Graphic control: disposal 1 (leave in place), no transparency.
+        out.write(byteArrayOf(0x21, 0xF9.toByte(), 4, (1 shl 2).toByte()))
+        le16(delayCs.coerceIn(2, 65535)) // most viewers treat 0-1 as "slow"
+        out.write(0); out.write(0)
+        // Image descriptor with a local color table of 256 entries.
+        out.write(0x2C)
+        le16(0); le16(0); le16(width); le16(height)
+        out.write(0x80 or 7)
+        for (j in 0 until 256) {
+            val c = if (j < palette.size) palette[j] else 0
+            out.write((c shr 16) and 0xFF); out.write((c shr 8) and 0xFF); out.write(c and 0xFF)
         }
-        flush()
-        val bw = maxX - minX + 1
-        val bh = maxY - minY + 1
-        val box = ByteArray(bw * bh)
-        var p = 0
-        for (y in minY..maxY) for (x in minX..maxX) {
-            val i = y * width + x
-            val v = idx[i]
-            if (v != TRANSPARENT) shown[i] = v
-            box[p++] = v.toByte()
-        }
-        val img = ByteArrayOutputStream(bw * bh / 2 + 64)
-        img.write(0x2C)
-        img.le16(minX); img.le16(minY); img.le16(bw); img.le16(bh)
-        img.write(0) // uses the global color table
-        lzw(box, img)
-        pending = img.toByteArray()
-        pendingDelay = delayCs
-        pendingTransparent = !first
+        val img = ByteArrayOutputStream(argb.size / 2 + 64)
+        lzw(idx, img)
+        img.writeTo(out)
     }
 
     fun finish() {
-        flush()
         out.write(0x3B)
         out.flush()
     }
 
-    private fun flush() {
-        val img = pending ?: return
-        val delay = pendingDelay.coerceIn(2, 65535) // most viewers treat 0-1 as "slow"
-        out.write(byteArrayOf(0x21, 0xF9.toByte(), 4))
-        // disposal 1 (leave in place), transparency flag
-        out.write((1 shl 2) or (if (pendingTransparent) 1 else 0))
-        le16(delay)
-        out.write(TRANSPARENT)
-        out.write(0)
-        out.write(img)
-        pending = null
-    }
-
     private fun le16(v: Int) { out.write(v and 0xFF); out.write((v shr 8) and 0xFF) }
-    private fun ByteArrayOutputStream.le16(v: Int) { write(v and 0xFF); write((v shr 8) and 0xFF) }
-
-    /** Collects the colors of every frame; [build] picks the GIF's palette from them. */
-    class Palette {
-        private val counts = IntArray(32768)
-        private val sumR = LongArray(32768)
-        private val sumG = LongArray(32768)
-        private val sumB = LongArray(32768)
-
-        fun add(argb: IntArray) {
-            for (c in argb) {
-                val k = key(c)
-                counts[k]++
-                sumR[k] += (c shr 16) and 0xFF; sumG[k] += (c shr 8) and 0xFF; sumB[k] += c and 0xFF
-            }
-        }
-
-        fun build(): IntArray = medianCut(counts, sumR, sumG, sumB, 255).first
-    }
 
     companion object {
-        /** Color difference above which a pixel is redrawn (per channel, 0-255). Hides video noise. */
-        private const val TOLERANCE = 6
-        const val TRANSPARENT = 255
+        private fun key18(c: Int) = ((c shr 6) and 0x3F000) or ((c shr 4) and 0xFC0) or ((c shr 2) and 0x3F)
 
-        /** For each 15-bit color, the palette index closest to it. */
-        private fun nearestLookup(palette: IntArray): IntArray = IntArray(32768) { k ->
-            val r = ((k shr 10) and 31) * 8 + 4
-            val g = ((k shr 5) and 31) * 8 + 4
-            val b = (k and 31) * 8 + 4
+        private const val REFINE_ROUNDS = 2
+
+        /** The palette index closest to an RGB color. */
+        private fun closest(palette: IntArray, c: Int): Int {
+            val r = (c shr 16) and 0xFF
+            val g = (c shr 8) and 0xFF
+            val b = c and 0xFF
             var best = 0; var bestD = Int.MAX_VALUE
             for (i in palette.indices) {
                 val c = palette[i]
@@ -153,30 +107,23 @@ class GifEncoder(
                 val d = 2 * dr * dr + 4 * dg * dg + 3 * db * db // eyes are most sensitive to green
                 if (d < bestD) { bestD = d; best = i }
             }
-            best
+            return best
         }
-
-        private fun key(c: Int) = ((c shr 9) and 0x7C00) or ((c shr 6) and 0x3E0) or ((c shr 3) and 0x1F)
-
-        private fun differs(a: Int, b: Int): Boolean =
-            Math.abs(((a shr 16) and 0xFF) - ((b shr 16) and 0xFF)) > TOLERANCE ||
-                Math.abs(((a shr 8) and 0xFF) - ((b shr 8) and 0xFF)) > TOLERANCE ||
-                Math.abs((a and 0xFF) - (b and 0xFF)) > TOLERANCE
 
         /**
          * Splits the used colors into at most [max] boxes, biggest spread first.
-         * Returns the palette (RGB) and, for each 15-bit color, its palette index.
+         * Colors are 18-bit keys (6 bits per channel). Returns the palette (RGB, each the average of its pixels).
          */
         internal fun medianCut(
             counts: IntArray, sumR: LongArray, sumG: LongArray, sumB: LongArray, max: Int,
-        ): Pair<IntArray, IntArray> {
-            val used = (0 until 32768).filter { counts[it] > 0 }.toIntArray()
+        ): IntArray {
+            val used = (0 until (1 shl 18)).filter { counts[it] > 0 }.toIntArray()
             val boxes = mutableListOf(used)
-            fun ch(k: Int, axis: Int) = when (axis) { 0 -> (k shr 10) and 31; 1 -> (k shr 5) and 31; else -> k and 31 }
-            fun spread(b: IntArray): Pair<Int, Int> { // (range * pixels, axis)
+            fun ch(k: Int, axis: Int) = when (axis) { 0 -> (k shr 12) and 63; 1 -> (k shr 6) and 63; else -> k and 63 }
+            fun spread(b: IntArray): Pair<Int, Int> { // (range, axis)
                 var best = -1; var axis = 0
                 for (a in 0..2) {
-                    var lo = 31; var hi = 0
+                    var lo = 63; var hi = 0
                     for (k in b) { val v = ch(k, a); if (v < lo) lo = v; if (v > hi) hi = v }
                     if (hi - lo > best) { best = hi - lo; axis = a }
                 }
@@ -202,14 +149,11 @@ class GifEncoder(
                 boxes[pick] = b.subList(0, cut).toIntArray()
                 boxes.add(b.subList(cut, b.size).toIntArray())
             }
-            val palette = IntArray(boxes.size)
-            val lookup = IntArray(32768)
-            boxes.forEachIndexed { i, b ->
+            return IntArray(boxes.size) { i ->
                 var n = 0L; var r = 0L; var g = 0L; var bl = 0L
-                for (k in b) { n += counts[k]; r += sumR[k]; g += sumG[k]; bl += sumB[k]; lookup[k] = i }
-                palette[i] = if (n == 0L) 0 else (((r / n).toInt() shl 16) or ((g / n).toInt() shl 8) or (bl / n).toInt())
+                for (k in boxes[i]) { n += counts[k]; r += sumR[k]; g += sumG[k]; bl += sumB[k] }
+                if (n == 0L) 0 else (((r / n).toInt() shl 16) or ((g / n).toInt() shl 8) or (bl / n).toInt())
             }
-            return palette to lookup
         }
 
         /** GIF LZW with 8-bit minimum code size, written in 255-byte sub-blocks. */

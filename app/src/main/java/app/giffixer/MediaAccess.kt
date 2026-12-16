@@ -28,4 +28,9 @@ object Settings {
         runCatching { TwitterFormat.valueOf(prefs(ctx).getString("twitterFormat", null)!!) }.getOrDefault(TwitterFormat.GIF)
 
     fun setTwitterFormat(ctx: Context, f: TwitterFormat) = prefs(ctx).edit().putString("twitterFormat", f.name).apply()
+
+    /** Undo buttons on the Fixed tab, for testing. Off by default. */
+    fun undoEnabled(ctx: Context): Boolean = prefs(ctx).getBoolean("undoEnabled", false)
+
+    fun setUndoEnabled(ctx: Context, on: Boolean) = prefs(ctx).edit().putBoolean("undoEnabled", on).apply()
 }

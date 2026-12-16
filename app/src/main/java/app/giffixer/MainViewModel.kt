@@ -65,6 +65,10 @@ data class UiState(
     val fixedSince: Long = 0L,
     /** How broken Twitter GIFs are saved (Settings tab). */
     val twitterFormat: TwitterFormat = TwitterFormat.GIF,
+    /** Undo buttons on the Fixed tab (Settings). */
+    val undoEnabled: Boolean = false,
+    /** Being undone right now. */
+    val undoing: String? = null,
 ) {
     val fixedTab get() = history.filter { it.fixedAt > fixedSince }
 }
@@ -74,7 +78,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _state = MutableStateFlow(
         UiState(
             history = History.load(app), watchEnabled = Watcher.isEnabled(app), fixedSince = History.fixedSince(app),
-            twitterFormat = Settings.twitterFormat(app),
+            twitterFormat = Settings.twitterFormat(app), undoEnabled = Settings.undoEnabled(app),
         )
     )
     val state = _state.asStateFlow()
@@ -244,9 +248,60 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(pendingRequest = req.intentSender) }
     }
 
+    fun setUndoEnabled(on: Boolean) {
+        Settings.setUndoEnabled(ctx, on)
+        _state.update { it.copy(undoEnabled = on) }
+    }
+
+    private var awaitingUndo: FixRecord? = null
+
+    /** Asks for permission to change the fixed file (and its original), then puts it back. */
+    fun requestUndo(r: FixRecord) {
+        val s = _state.value
+        if (s.fixing || s.undoing != null || awaitingUndo != null || !r.canUndo) return
+        awaitingUndo = r
+        val req = runCatching { MediaStore.createWriteRequest(ctx.contentResolver, r.undoUris) }.getOrElse {
+            awaitingUndo = null
+            _state.update { it.copy(message = "Can't undo: the file is gone.") }
+            return
+        }
+        _state.update { it.copy(pendingRequest = req.intentSender) }
+    }
+
+    private fun finishUndo(r: FixRecord, approved: Boolean) {
+        if (!approved) {
+            _state.update { it.copy(message = "Nothing was changed.") }
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(undoing = r.uri + r.fixedAt) }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val original = Fixer.undo(ctx, r)
+                    History.remove(ctx, r)
+                    // Back in the Found tab if it's broken again (it should be).
+                    GifScanner.queryOne(ctx.contentResolver, original)?.let { GifScanner.check(ctx.contentResolver, it) }
+                        ?.takeIf { it !== GifScanner.NOT_BROKEN }
+                }
+            }
+            val item = result.getOrNull()
+            if (item != null) removedMidScan[item.uri.toString()] = item
+            _state.update { s ->
+                s.copy(
+                    undoing = null,
+                    history = History.load(ctx),
+                    toFix = if (item == null) s.toFix
+                        else (s.toFix.filterNot { it.uri == item.uri } + item).sortedByDescending { it.dateAdded },
+                    message = result.exceptionOrNull()?.let { "Couldn't undo: ${it.message ?: it.javaClass.simpleName}" } ?: "Undone.",
+                )
+            }
+        }
+    }
+
     fun requestLaunched() = _state.update { it.copy(pendingRequest = null) }
 
     fun onWriteResult(approved: Boolean) {
+        awaitingUndo?.let { awaitingUndo = null; finishUndo(it, approved); return }
         val items = awaitingApproval
         awaitingApproval = emptyList()
         if (!approved || items.isEmpty()) {

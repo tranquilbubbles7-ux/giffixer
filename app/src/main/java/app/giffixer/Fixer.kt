@@ -32,7 +32,21 @@ data class FixRecord(
     val savedAs: SaveAs? = null,
     /** Fixed, with a side note (e.g. the original couldn't be moved to the trash). */
     val note: String? = null,
+    /** Saved as GIF: the original MP4, now in the trash. For Undo. */
+    val originalUri: String? = null,
+    /** Repaired in place as MP4: a copy of the original file in app storage. For Undo. */
+    val backup: String? = null,
 ) {
+    /** Undo can put the file back the way it was. */
+    val canUndo: Boolean get() = ok && when {
+        !isVideo -> true
+        savedAs == SaveAs.GIF -> originalUri != null
+        else -> backup != null
+    }
+
+    /** The files Undo changes (it needs permission for each). */
+    val undoUris: List<Uri> get() = listOfNotNull(uri, originalUri).map(Uri::parse)
+
     /** The file is a video now (a broken Twitter GIF kept as MP4). */
     val isVideoFile: Boolean get() = isVideo && savedAs != SaveAs.GIF
 
@@ -44,7 +58,8 @@ data class FixRecord(
     /** The folder without the "Internal storage/" older versions saved. */
     val folderLabel: String get() = Sources.shortFolder(folder)
 
-    val sourceLabel: String? get() = source ?: Sources.fromPath(folderLabel)
+    /** Twitter, Reddit or Other; older entries saved other names ("Downloads"), so it's worked out again. */
+    val sourceLabel: String get() = Sources.label(source) ?: Sources.fromPath(folderLabel)
 
     fun toJson() = JSONObject()
         .put("uri", uri).put("oldName", oldName).put("newName", newName).put("folder", folder)
@@ -52,6 +67,7 @@ data class FixRecord(
         .put("ok", ok).put("datesKept", datesKept).put("error", error ?: JSONObject.NULL)
         .put("kind", kind.name).put("source", source ?: JSONObject.NULL)
         .put("savedAs", savedAs?.name ?: JSONObject.NULL).put("note", note ?: JSONObject.NULL)
+        .put("originalUri", originalUri ?: JSONObject.NULL).put("backup", backup ?: JSONObject.NULL)
 
     companion object {
         fun fromJson(o: JSONObject) = FixRecord(
@@ -65,6 +81,8 @@ data class FixRecord(
             source = if (o.isNull("source")) null else o.optString("source").ifEmpty { null },
             savedAs = if (o.isNull("savedAs")) null else runCatching { SaveAs.valueOf(o.optString("savedAs")) }.getOrNull(),
             note = if (o.isNull("note")) null else o.optString("note").ifEmpty { null },
+            originalUri = if (o.isNull("originalUri")) null else o.optString("originalUri").ifEmpty { null },
+            backup = if (o.isNull("backup")) null else o.optString("backup").ifEmpty { null },
         )
     }
 }
@@ -90,6 +108,8 @@ object Fixer {
         var resultUri = item.uri
         var after: MediaItem? = null
         var newSize = item.size
+        var originalUri: String? = null
+        var backup: File? = null
         try {
             require(item.size in 1..200L * 1024 * 1024) { "File is too large" }
             val original = resolver.openInputStream(item.uri)?.use { it.readBytes() }
@@ -104,6 +124,8 @@ object Fixer {
                 check(readableDurationMs(tmp) > 0) { "Still unreadable after repair" }
                 when (saveAs) {
                     SaveAs.MP4 -> {
+                        // A copy of the original, so Undo can put it back.
+                        backup = Backups.save(ctx, item, original)
                         try {
                             resolver.openOutputStream(item.uri, "wt")?.use { it.write(repaired) }
                                 ?: error("Couldn't write the file")
@@ -122,6 +144,7 @@ object Fixer {
                         } finally {
                             gif.delete()
                         }
+                        originalUri = item.uri.toString()
                         if (!trash(resolver, item.uri)) note = "Original MP4 kept"
                     }
                 }
@@ -134,6 +157,7 @@ object Fixer {
         } catch (e: Exception) {
             problem = e.message ?: e.javaClass.simpleName
         }
+        if (problem != null && saveAs == SaveAs.MP4) backup?.delete()
         return FixRecord(
             uri = resultUri.toString(),
             oldName = item.name,
@@ -150,7 +174,49 @@ object Fixer {
             source = item.source,
             savedAs = saveAs,
             note = note,
+            originalUri = originalUri,
+            backup = backup?.path,
         )
+    }
+
+    /**
+     * Puts a fixed file back the way it was: renames a GIF back to .jpg, writes the original MP4
+     * back from its copy, or brings the original MP4 back from the trash and trashes the GIF.
+     * Returns the original file's uri. Caller must hold write access to [FixRecord.undoUris].
+     */
+    fun undo(ctx: Context, r: FixRecord): Uri {
+        val resolver = ctx.contentResolver
+        val uri = Uri.parse(r.uri)
+        when {
+            !r.isVideo -> {
+                try {
+                    resolver.update(uri, ContentValues().apply {
+                        put(MediaColumns.DISPLAY_NAME, r.oldName)
+                        put(MediaColumns.MIME_TYPE, "image/jpeg")
+                    }, null, null)
+                } catch (e: Exception) {
+                    resolver.update(uri, ContentValues().apply { put(MediaColumns.DISPLAY_NAME, r.oldName) }, null, null)
+                }
+                return uri
+            }
+            r.savedAs == SaveAs.GIF -> {
+                val original = Uri.parse(r.originalUri ?: error("Can't undo this one"))
+                resolver.update(original, ContentValues().apply { put(MediaColumns.IS_TRASHED, 0) }, null, null)
+                check(GifScanner.queryOne(resolver, original) != null) { "The original MP4 is gone" }
+                trash(resolver, uri)
+                return original
+            }
+            else -> {
+                val copy = File(r.backup ?: error("Can't undo this one"))
+                check(copy.exists()) { "The original copy is gone" }
+                val before = GifScanner.queryOne(resolver, uri) ?: error("The file is gone")
+                resolver.openOutputStream(uri, "wt")?.use { out -> copy.inputStream().use { it.copyTo(out) } }
+                    ?: error("Couldn't write the file")
+                keepDates(ctx, uri, before.copy(dateTaken = r.galleryDate))
+                copy.delete()
+                return uri
+            }
+        }
     }
 
     /**
@@ -284,6 +350,24 @@ object Fixer {
             kind = Kind.GIF_AS_JPG,
             source = item.source,
         )
+    }
+}
+
+/** Copies of MP4s from before they were repaired in place, so Undo can put them back. */
+object Backups {
+    private const val MAX_BYTES = 300L * 1024 * 1024
+
+    fun save(ctx: Context, item: MediaItem, bytes: ByteArray): File {
+        val dir = File(ctx.filesDir, "originals").apply { mkdirs() }
+        val f = File(dir, "${item.volume}-${item.id}-${System.currentTimeMillis()}.mp4")
+        f.writeBytes(bytes)
+        // Oldest copies go first once they add up to more than MAX_BYTES.
+        var total = 0L
+        dir.listFiles()?.sortedByDescending { it.lastModified() }?.forEach {
+            total += it.length()
+            if (total > MAX_BYTES && it != f) it.delete()
+        }
+        return f
     }
 }
 

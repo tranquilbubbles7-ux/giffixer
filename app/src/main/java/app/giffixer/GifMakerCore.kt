@@ -5,8 +5,7 @@ import java.io.OutputStream
 /** Frames in, GIF out, with no Android classes, so the whole pipeline can be tested on a PC. */
 object GifMakerCore {
     /**
-     * Goes through the frames twice: once to pick one palette for the whole GIF, then to encode.
-     * [forEachFrame] must hand over frames 0 until count, in order, each time it is called.
+     * [forEachFrame] hands over frames 0 until count, in order.
      * [delayCs]: how long frame i shows, in 1/100 s.
      */
     fun encode(
@@ -14,9 +13,7 @@ object GifMakerCore {
         forEachFrame: ((index: Int, argb: IntArray) -> Unit) -> Unit,
         delayCs: (Int) -> Int,
     ) {
-        val colors = GifEncoder.Palette()
-        forEachFrame { _, argb -> colors.add(argb) }
-        val enc = GifEncoder(out, width, height, colors.build())
+        val enc = GifEncoder(out, width, height)
         forEachFrame { i, argb -> enc.addFrame(argb, delayCs(i)) }
         enc.finish()
     }
