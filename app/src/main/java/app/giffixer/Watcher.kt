@@ -127,7 +127,8 @@ object Watcher {
         p.edit().putLong("lastId", maxOf(lastId, items.maxOfOrNull { it.id } ?: 0L)).putLong("lastCheck", now).apply()
         val seen = checked(ctx) // entries are "uri|1" for a file to fix, "uri|0" for one that's fine
         val known = seen.associate { it.substringBeforeLast('|') to it.endsWith("|1") }
-        val results = items.associate { item ->
+        val ignored = Ignored.all(ctx)
+        val results = items.filter { it.uri.toString() !in ignored }.associate { item ->
             val key = item.uri.toString()
             key to (known[key] ?: GifScanner.check(resolver, item).let { it != null && it != GifScanner.NOT_BROKEN })
         }

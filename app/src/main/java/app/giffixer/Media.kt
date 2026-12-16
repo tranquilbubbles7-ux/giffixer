@@ -90,6 +90,17 @@ object Sources {
     }
 }
 
+/** Videos you chose to ignore (found by mistake, e.g. silent videos that play fine), by uri. */
+object Ignored {
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences("ui", Context.MODE_PRIVATE)
+
+    fun all(ctx: Context): Set<String> = prefs(ctx).getStringSet("ignored", null)?.toSet() ?: emptySet()
+
+    fun add(ctx: Context, uri: String) = prefs(ctx).edit().putStringSet("ignored", all(ctx) + uri).apply()
+
+    fun remove(ctx: Context, uri: String) = prefs(ctx).edit().putStringSet("ignored", all(ctx) - uri).apply()
+}
+
 /** What a full scan found, and how much it looked at. */
 data class ScanResult(val found: List<MediaItem>, val jpgs: Int, val videos: Int)
 
@@ -320,11 +331,14 @@ object GifScanner {
         val fineJpgs = HashSet<String>()
         val fineVideos = HashSet<String>()
         val found = mutableListOf<MediaItem>()
+        val ignored = Ignored.all(ctx)
         progress(0, all.size)
         all.forEachIndexed { i, item ->
             val key = item.cacheKey
             val fine = if (item.isVideo) fineVideos else fineJpgs
-            if (key in (if (item.isVideo) knownVideos else knownJpgs)) {
+            if (item.uri.toString() in ignored) {
+                // Ignored: not checked, and not remembered as fine, so it shows again if un-ignored.
+            } else if (key in (if (item.isVideo) knownVideos else knownJpgs)) {
                 fine += key
             } else when (val r = check(resolver, item)) {
                 null -> {} // unreadable right now; try again next scan

@@ -22,6 +22,11 @@ Each file shows where it came from: Reddit (an `RDT_` file name or a Reddit fold
 (a Twitter or X folder), or Other. The file's contents aren't used, since Twitter's video tag
 also shows up on Twitter videos saved through other apps.
 
+- **Uneven** means frame lengths more than 10% apart. Phone recordings with no sound vary by
+  about 1%, so they aren't flagged for it. **Ignore** (under Fix) takes a video found by mistake
+  off the list; **Settings > Ignored files** lists those and can unignore them.
+- **Thumbnails** of broken videos come from a repaired copy, deleted right after. A video that
+  still can't be read shows a broken-video icon.
 - **Video scanning stays fast.** Only videos Android couldn't read (no length on record), plus any
   in a Twitter folder, are opened, and only their index (a few KB) is read.
 
@@ -33,7 +38,7 @@ also shows up on Twitter videos saved through other apps.
 - **Fixed tab** lists every fixed file, its old name, its folder, and whether the dates were kept.
   Tap any entry to open it.
 - **Settings** (gear icon) holds save alerts, the Undo button for the Fixed tab (off by
-  default; it puts a fixed file back as it was), and the save format.
+  default; it puts a fixed file back as it was), the save format, and Ignored files.
 - **Alerts (optional)** show a notification a few seconds after a GIF is saved as a JPG.
   Tapping it opens the app straight to the Allow prompt. This uses WorkManager content
   triggers, so nothing runs in the background between saves.

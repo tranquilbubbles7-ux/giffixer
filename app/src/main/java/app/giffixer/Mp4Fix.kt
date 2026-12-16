@@ -118,15 +118,22 @@ object Mp4Fix {
         return List(u32(p, 4).toInt()) { k -> u32(p, 8 + 8 * k) to u32(p, 12 + 8 * k) }
     }
 
-    /** Frame lengths differ, ignoring the last frame (muxers often give it any length). */
+    /**
+     * Frame lengths differ by more than [UNEVEN_RATIO] (the last frame doesn't count). Twitter's
+     * alternate 3 and 4 ticks (33% apart), which the phone can't play. Phone recordings vary by a
+     * tick or so of rounding (about 1%) and play fine.
+     */
     private fun uneven(entries: List<Pair<Long, Long>>): Boolean {
-        val deltas = HashSet<Long>()
+        var min = Long.MAX_VALUE
+        var max = 0L
         entries.forEachIndexed { i, (count, delta) ->
             val c = if (i == entries.lastIndex) count - 1 else count
-            if (c > 0) deltas += delta
+            if (c > 0 && delta > 0) { min = minOf(min, delta); max = maxOf(max, delta) }
         }
-        return deltas.size > 1
+        return max > 0 && max > min * UNEVEN_RATIO
     }
+
+    private const val UNEVEN_RATIO = 1.1
 
     private fun timescale(mdhd: Box): Long =
         if (mdhd.payload[0].toInt() == 1) u32(mdhd.payload, 20) else u32(mdhd.payload, 12)

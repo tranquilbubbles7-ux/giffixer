@@ -111,6 +111,7 @@ import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material3.Icon
 import androidx.activity.compose.BackHandler
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.IconButton
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -259,12 +260,13 @@ fun GifFixerScreen(vm: MainViewModel) {
     val snackbar = remember { SnackbarHostState() }
     var showHistory by rememberSaveable { mutableStateOf(false) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
+    var showIgnored by rememberSaveable { mutableStateOf(false) }
     val picker = remember { SaveAsPicker() }
     BackHandler(enabled = picker.key != null) { picker.key = null }
     var hasAccess by remember { mutableStateOf(hasReadAccess(ctx)) }
     val pager = rememberPagerState(pageCount = { 2 })
     val scope = rememberCoroutineScope()
-    LaunchedEffect(state.showFound) { if (state.showFound > 0) { showHistory = false; showSettings = false; pager.scrollToPage(0) } }
+    LaunchedEffect(state.showFound) { if (state.showFound > 0) { showHistory = false; showSettings = false; showIgnored = false; pager.scrollToPage(0) } }
 
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -298,6 +300,12 @@ fun GifFixerScreen(vm: MainViewModel) {
         val r = snackbar.showSnackbar("Moved to trash", actionLabel = "Undo", duration = SnackbarDuration.Short)
         vm.trashedShown() // only after the snackbar closes: clearing it restarts this effect
         if (r == SnackbarResult.ActionPerformed) vm.undoTrash(item)
+    }
+    LaunchedEffect(state.ignored) {
+        val item = state.ignored ?: return@LaunchedEffect
+        val r = snackbar.showSnackbar("Ignored", actionLabel = "Undo", duration = SnackbarDuration.Short)
+        vm.ignoredShown()
+        if (r == SnackbarResult.ActionPerformed) vm.undoIgnore(item)
     }
 
     // Android's "Allow GIF Fixer to modify…?" prompt can be skipped once media management is on.
@@ -474,8 +482,22 @@ fun GifFixerScreen(vm: MainViewModel) {
         enter = slideInHorizontally(tween(300)) { it },
         exit = slideOutHorizontally(tween(250)) { it },
     ) {
+        // Each time Settings opens, so the Ignored files screen is ready. Not without access: every file
+        // would look deleted and be forgotten.
+        LaunchedEffect(hasAccess) { if (hasAccess) vm.loadIgnored() }
         SettingsScreen(state, onBack = { showSettings = false }, onAlerts = ::setAlerts, onFormat = vm::setTwitterFormat,
-            onUndo = vm::setUndoEnabled)
+            onUndo = vm::setUndoEnabled, onIgnored = { showIgnored = true })
+    }
+
+    // Over Settings, so Back (registered after Settings' own) returns there.
+    BackHandler(enabled = showIgnored) { showIgnored = false }
+    AnimatedVisibility(
+        visible = showIgnored,
+        enter = slideInHorizontally(tween(300)) { it },
+        exit = slideOutHorizontally(tween(250)) { it },
+    ) {
+        IgnoredScreen(state.ignoredFiles, onBack = { showIgnored = false },
+            onOpen = { openMedia(ctx, it.uri, it.isVideo) }, onUnignore = vm::unignore)
     }
 
     BackHandler(enabled = showHistory) { showHistory = false }
@@ -798,7 +820,7 @@ private fun ToFixList(
                 modifier = Modifier.rowAnimation(this)
                     .onGloballyPositioned { picker.rows[key] = it },
                 highlight = newColor.copy(alpha = 0.28f * tint),
-                model = item.uri,
+                model = item.thumbnailModel,
                 title = item.name,
                 source = item.source,
                 problem = item.kind.label,
@@ -830,13 +852,21 @@ private fun ToFixList(
                     ) { showChoice ->
                         if (showChoice) {
                             SaveAsChoice(enabled = !state.fixing) { choosing = null; onFix(item, it) }
-                        } else FilledTonalButton(
-                            onClick = {
-                                if (item.isVideo && state.twitterFormat == TwitterFormat.ASK) choosing = key
-                                else onFix(item, null)
-                            },
-                            enabled = !state.fixing,
-                        ) { Text("Fix") }
+                        } else Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            FilledTonalButton(
+                                onClick = {
+                                    if (item.isVideo && state.twitterFormat == TwitterFormat.ASK) choosing = key
+                                    else onFix(item, null)
+                                },
+                                enabled = !state.fixing,
+                            ) { Text("Fix") }
+                            // Videos only: some that play fine (e.g. with no sound) can look broken.
+                            if (item.isVideo) TextButton(
+                                onClick = { vm.ignore(item) }, enabled = !state.fixing,
+                                contentPadding = PaddingValues(horizontal = 8.dp),
+                                modifier = Modifier.height(24.dp),
+                            ) { Text("Ignore", style = MaterialTheme.typography.labelSmall) }
+                        }
                     }
                 },
             )
@@ -1022,12 +1052,7 @@ private fun MediaRow(
                 .background(MaterialTheme.colorScheme.surfaceVariant)
                 .then(if (thumbnailOpens) Modifier.clickable(onClick = onClick) else Modifier),
         ) {
-            AsyncImage(
-                model = model,
-                contentDescription = if (thumbnailOpens) "Open" else null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
+            Thumbnail(model, Modifier.fillMaxSize(), contentDescription = if (thumbnailOpens) "Open" else null)
             // Drawn over the still picture once it starts.
             if (playVideo && model is Uri) LoopingVideo(model, Modifier.fillMaxSize())
         }
@@ -1105,7 +1130,7 @@ private fun SaveAsChoice(enabled: Boolean, onPick: (SaveAs) -> Unit) {
 @Composable
 private fun SettingsScreen(
     state: UiState, onBack: () -> Unit, onAlerts: (Boolean) -> Unit, onFormat: (TwitterFormat) -> Unit,
-    onUndo: (Boolean) -> Unit,
+    onUndo: (Boolean) -> Unit, onIgnored: () -> Unit,
 ) {
     Scaffold(
         topBar = {
@@ -1117,7 +1142,7 @@ private fun SettingsScreen(
             )
         },
     ) { pad ->
-        Box(Modifier.padding(pad)) { SettingsList(state, onAlerts, onFormat, onUndo) }
+        Box(Modifier.padding(pad)) { SettingsList(state, onAlerts, onFormat, onUndo, onIgnored) }
     }
 }
 
@@ -1137,6 +1162,7 @@ private fun SwitchSetting(title: String, checked: Boolean, onChange: (Boolean) -
 @Composable
 private fun SettingsList(
     state: UiState, onAlerts: (Boolean) -> Unit, onFormat: (TwitterFormat) -> Unit, onUndo: (Boolean) -> Unit,
+    onIgnored: () -> Unit,
 ) {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp)) {
         item {
@@ -1153,8 +1179,8 @@ private fun SettingsList(
             )
         }
         val options = listOf(
-            Triple(TwitterFormat.GIF, "GIF", "Loops in the gallery. Larger file size."),
-            Triple(TwitterFormat.MP4, "MP4", "Smaller file size. Plays as a video."),
+            Triple(TwitterFormat.GIF, "GIF", "Loops in the gallery. Largest file size."),
+            Triple(TwitterFormat.MP4, "MP4", "Smallest file size. Plays as a video."),
             Triple(TwitterFormat.WEBP, "WebP", "Loops in the gallery. Smaller than GIF."),
             Triple(TwitterFormat.ASK, "Choose each time", "Pick GIF, MP4 or WebP when you tap Fix. Fix all saves as GIFs."),
         )
@@ -1170,7 +1196,88 @@ private fun SettingsList(
                 }
             }
         }
+        item {
+            HorizontalDivider(Modifier.padding(top = 8.dp))
+            Row(
+                Modifier.fillMaxWidth().clickable(onClick = onIgnored).padding(horizontal = 16.dp, vertical = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Ignored files", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            HorizontalDivider()
+        }
     }
+}
+
+/** Opened from Settings only: the ignored videos, listed like History. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun IgnoredScreen(
+    files: List<MediaItem>, onBack: () -> Unit, onOpen: (MediaItem) -> Unit, onUnignore: (MediaItem) -> Unit,
+) {
+    val ctx = LocalContext.current
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Ignored files") },
+                navigationIcon = {
+                    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
+                },
+            )
+        },
+    ) { pad ->
+        LazyColumn(Modifier.padding(pad).fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp)) {
+            if (files.isEmpty()) {
+                item(key = "empty") { EmptyNote("No ignored files", Modifier.emptyAnimation(this)) }
+            }
+            items(files, key = { it.uri.toString() }) { item ->
+                MediaRow(
+                    modifier = Modifier.rowAnimation(this),
+                    model = item.thumbnailModel,
+                    title = item.name,
+                    source = item.source,
+                    lines = listOf(
+                        folderText(item.folderLabel),
+                        "${Formatter.formatShortFileSize(ctx, item.size)} · ${dateFmt.format(Date(item.galleryDateMillis))}",
+                    ),
+                    onClick = { onOpen(item) },
+                    thumbnailOpens = true,
+                    trailing = { TextButton(onClick = { onUnignore(item) }) { Text("Unignore") } },
+                )
+            }
+        }
+    }
+}
+
+/**
+ * A file's picture, on gray while it loads. Broken videos get a still from a repaired copy
+ * ([BrokenVideoThumb]); if even that can't be read, a "broken video" icon.
+ */
+@Composable
+private fun Thumbnail(model: Any, modifier: Modifier, contentDescription: String? = null) {
+    Box(modifier.background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) {
+        var failed by remember(model) { mutableStateOf(false) }
+        if (failed && model is BrokenVideoThumb) Icon(
+            BrokenVideoIcon, contentDescription = "Can't show this video",
+            tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.fillMaxSize(0.45f),
+        ) else AsyncImage(
+            model = model, contentDescription = contentDescription, contentScale = ContentScale.Crop,
+            onError = { failed = true }, modifier = Modifier.fillMaxSize(),
+        )
+    }
+}
+
+/** Material "videocam off" icon (a video camera with a slash), for videos that can't be shown. */
+private val BrokenVideoIcon: ImageVector by lazy {
+    ImageVector.Builder("BrokenVideo", 24.dp, 24.dp, 24f, 24f).addPath(
+        addPathNodes(
+            "M21,6.5l-4,4V7c0,-0.55 -0.45,-1 -1,-1H9.82L21,17.18V6.5zM3.27,2L2,3.27 4.73,6H4c-0.55,0 -1,0.45 " +
+                "-1,1v10c0,0.55 0.45,1 1,1h12c0.21,0 0.39,-0.08 0.54,-0.18L19.73,21 21,19.73 3.27,2z"
+        ),
+        fill = SolidColor(Color.Black),
+    ).build()
 }
 
 /**

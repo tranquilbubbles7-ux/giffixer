@@ -44,6 +44,15 @@ class Mp4FixTest {
         )
     }
 
+    /** A silent phone recording: frame lengths 3781-3820 at 1/90000 s (rounding), plays fine. */
+    @Test fun phoneRecordingWithoutSoundIsNotFlagged() {
+        val mute = File(dir, "mute.mp4")
+        assumeTrue(mute.exists())
+        val bytes = mute.readBytes()
+        assertFalse(Mp4Fix.analyzeMoov(Mp4Fix.findMoov(bytes)!!).fixable)
+        assertNull(Mp4Fix.retime(bytes))
+    }
+
     @Test fun detectsTwitterSample() {
         assumeTrue(sample.exists())
         val a = Mp4Fix.analyzeMoov(Mp4Fix.findMoov(sample.readBytes())!!)

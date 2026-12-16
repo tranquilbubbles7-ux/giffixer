@@ -13,11 +13,13 @@ class GifFixerApp : Application(), ImageLoaderFactory {
     }
 
     // Animated thumbnails; Coil detects GIFs by content, so it works even for .jpg names.
-    // Videos show their first frame (once fixed; Android can't read them before).
+    // Fixed videos show their first frame; broken ones a frame from a repaired copy (BrokenVideoThumb).
     override fun newImageLoader(): ImageLoader = ImageLoader.Builder(this)
         .components {
             add(ImageDecoderDecoder.Factory())
             add(VideoFrameDecoder.Factory())
+            add(BrokenVideoThumbFetcher.Factory())
+            add(BrokenVideoThumbFetcher.Key())
         }
         .crossfade(true)
         .build()

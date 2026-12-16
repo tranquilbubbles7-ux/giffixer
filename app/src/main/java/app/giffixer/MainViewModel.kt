@@ -44,6 +44,10 @@ data class UiState(
     val trashRequest: IntentSender? = null,
     /** Just moved to the trash: offer Undo. */
     val trashed: MediaItem? = null,
+    /** Just ignored: offer Undo. */
+    val ignored: MediaItem? = null,
+    /** Every ignored file still on the phone, for the Ignored files screen. */
+    val ignoredFiles: List<MediaItem> = emptyList(),
     /** Just removed from History: offer Undo. */
     val removedRecord: FixRecord? = null,
     /**
@@ -125,6 +129,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Newest picture ID when the list was last scanned. */
     private var scannedNewestId = Long.MAX_VALUE
+
+    /**
+     * A GIF or WebP saved by a fix is a new file in the gallery, which would otherwise look like
+     * a new download and start a scan. The lists are already up to date, so it counts as seen.
+     */
+    private fun markOwnFilesSeen() {
+        if (scannedNewestId == Long.MAX_VALUE) return // no scan yet
+        runCatching { scannedNewestId = GifScanner.newestId(ctx.contentResolver) }
+    }
 
     // While the app is open, pick up GIFs as they're saved (instead of an alert).
     private val mediaObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
@@ -292,6 +305,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 runCatching {
                     val original = Fixer.undo(ctx, r)
                     History.remove(ctx, r)
+                    markOwnFilesSeen()
                     // Back in the Found tab if it's broken again (it should be).
                     GifScanner.queryOne(ctx.contentResolver, original)?.let { GifScanner.check(ctx.contentResolver, it) }
                         ?.takeIf { it !== GifScanner.NOT_BROKEN }
@@ -326,6 +340,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val saveAs = awaitingSaveAs
             val results = withContext(Dispatchers.IO) {
                 items.map { it to Fixer.fix(ctx, it, saveAs) }.also { r -> History.add(ctx, r.map { it.second }) }
+                    .also { markOwnFilesSeen() }
             }
             val records = results.map { it.second }
             // A GIF made from a video is a new file, so match by the item that was fixed.
@@ -415,6 +430,49 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun trashedShown() = _state.update { it.copy(trashed = null) }
+
+    /** Takes a video found by mistake off the list; scans and alerts skip it from now on. */
+    fun ignore(item: MediaItem) {
+        Ignored.add(ctx, item.uri.toString())
+        removedMidScan[item.uri.toString()] = null
+        _state.update { s -> s.copy(toFix = s.toFix.filterNot { it.uri == item.uri }, ignored = item) }
+    }
+
+    fun undoIgnore(item: MediaItem) {
+        Ignored.remove(ctx, item.uri.toString())
+        removedMidScan[item.uri.toString()] = item
+        _state.update { s -> s.copy(toFix = (s.toFix.filterNot { it.uri == item.uri } + item).sortedByDescending { it.dateAdded }) }
+    }
+
+    fun ignoredShown() = _state.update { it.copy(ignored = null) }
+
+    /** Looks up the ignored files for their screen; ones no longer on the phone are forgotten. */
+    fun loadIgnored() {
+        viewModelScope.launch {
+            val files = withContext(Dispatchers.IO) {
+                Ignored.all(ctx).mapNotNull { u ->
+                    val item = runCatching { GifScanner.queryOne(ctx.contentResolver, Uri.parse(u)) }
+                        .getOrElse { return@mapNotNull null } // couldn't look: don't forget it
+                    if (item == null) Ignored.remove(ctx, u) // deleted since
+                    item
+                }.sortedByDescending { it.dateAdded }
+            }
+            _state.update { it.copy(ignoredFiles = files) }
+        }
+    }
+
+    /** From Ignored files: back on the Found list if it still looks broken. */
+    fun unignore(item: MediaItem) {
+        Ignored.remove(ctx, item.uri.toString())
+        _state.update { s -> s.copy(ignoredFiles = s.ignoredFiles.filterNot { it.uri == item.uri }) }
+        viewModelScope.launch {
+            val found = withContext(Dispatchers.IO) {
+                runCatching { GifScanner.check(ctx.contentResolver, item) }.getOrNull()?.takeIf { it !== GifScanner.NOT_BROKEN }
+            } ?: return@launch
+            removedMidScan[found.uri.toString()] = found
+            _state.update { s -> s.copy(toFix = (s.toFix.filterNot { it.uri == found.uri } + found).sortedByDescending { it.dateAdded }) }
+        }
+    }
 
     private var removedAt = -1
 
