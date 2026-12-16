@@ -119,6 +119,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.AnimatedContent
@@ -330,12 +331,8 @@ fun GifFixerScreen(vm: MainViewModel) {
             vm.requestFix(items, saveAs)
         }
     }
-    // Fix all with "Choose each time": one "Save as" choice for the broken Twitter GIFs in the batch.
-    var chooseForAll by remember { mutableStateOf<List<MediaItem>?>(null) }
-    fun fixAll(items: List<MediaItem>) {
-        if (state.twitterFormat == TwitterFormat.ASK && items.any { it.isVideo }) chooseForAll = items
-        else askToFix(items)
-    }
+    // With "Choose each time", Fix all saves broken Twitter GIFs as GIF (see MainViewModel.requestFix).
+    fun fixAll(items: List<MediaItem>) = askToFix(items)
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         hasAccess = hasReadAccess(ctx)
@@ -471,20 +468,6 @@ fun GifFixerScreen(vm: MainViewModel) {
                 TextButton(onClick = { offerManageMedia = false; openManageMedia() }) { Text("Open settings") }
             },
             dismissButton = { TextButton(onClick = notNow) { Text("Not now") } },
-        )
-    }
-
-    chooseForAll?.let { items ->
-        AlertDialog(
-            onDismissRequest = { chooseForAll = null },
-            title = { Text("Save Twitter GIFs as:") },
-            confirmButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { chooseForAll = null; askToFix(items, SaveAs.MP4) }) { Text("MP4") }
-                    Button(onClick = { chooseForAll = null; askToFix(items, SaveAs.GIF) }) { Text("GIF") }
-                }
-            },
-            dismissButton = { TextButton(onClick = { chooseForAll = null }) { Text("Cancel") } },
         )
     }
 
@@ -642,7 +625,9 @@ private fun StatusHeader(state: UiState) {
         state.scannedOnce -> {
             val j = state.jpgsChecked
             val v = state.videosChecked
-            "$j JPG${if (j == 1) "" else "s"}" + (if (v > 0) ", $v video${if (v == 1) "" else "s"}" else "") + " checked"
+            "$j JPG${if (j == 1) "" else "s"}" + (if (v > 0) ", $v video${if (v == 1) "" else "s"}" else "") + " checked" +
+                // When save alerts last looked for new files.
+                (if (state.watchEnabled && state.lastCheck > 0) " · Last checked ${lastCheckFmt(state.lastCheck)}" else "")
         }
         else -> "Not scanned yet"
     }
@@ -742,9 +727,10 @@ private fun CompactNotice(data: SnackbarData) {
 @Composable
 private fun goneColor() = if (isSystemInDarkTheme()) Color(0xFFE5483F) else Color(0xFF9A0E0E)
 
+/** "3:45 PM", or the date too if not today. Spaces don't break, so "PM" stays with the time. */
 private fun lastCheckFmt(ms: Long): String =
-    if (android.text.format.DateUtils.isToday(ms)) DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(ms))
-    else dateTimeFmt.format(Date(ms))
+    (if (android.text.format.DateUtils.isToday(ms)) DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(ms))
+    else dateTimeFmt.format(Date(ms))).replace(' ', ' ').replace(' ', ' ')
 
 /**
  * "Choose each time": which Found row shows "Save as: GIF / MP4" in place of Fix. A tap anywhere
@@ -831,8 +817,19 @@ private fun ToFixList(
                             tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     // Same width either way, so the file's details never move.
-                    Box(Modifier.width(FIX_SLOT), contentAlignment = Alignment.Center) {
-                        if (choosing == key) {
+                    // Fix fades and shrinks away as the Save as buttons fade and grow in, and back.
+                    AnimatedContent(
+                        targetState = choosing == key,
+                        modifier = Modifier.width(FIX_SLOT),
+                        contentAlignment = Alignment.Center,
+                        transitionSpec = {
+                            (fadeIn(tween(220, delayMillis = 60)) + scaleIn(tween(220, delayMillis = 60), initialScale = 0.85f)) togetherWith
+                                (fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.85f)) using
+                                SizeTransform(clip = false) // the Save as stack reaches past its slot
+                        },
+                        label = "saveAs",
+                    ) { showChoice ->
+                        if (showChoice) {
                             SaveAsChoice(enabled = !state.fixing) { choosing = null; onFix(item, it) }
                         } else FilledTonalButton(
                             onClick = {
@@ -1141,12 +1138,7 @@ private fun SettingsList(
 ) {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp)) {
         item {
-            SwitchSetting(
-                "Save alerts",
-                if (state.watchEnabled && state.lastCheck > 0) "Notify when a broken GIF is saved. Last checked ${lastCheckFmt(state.lastCheck)}"
-                else "Notify when a broken GIF is saved",
-                state.watchEnabled, onAlerts,
-            )
+            SwitchSetting("Save alerts", "Notify when a broken GIF is saved.", state.watchEnabled, onAlerts)
             SwitchSetting("Undo button", "Show Undo on fixed GIFs to put them back as they were.", state.undoEnabled, onUndo)
             HorizontalDivider()
         }
@@ -1161,7 +1153,7 @@ private fun SettingsList(
         val options = listOf(
             Triple(TwitterFormat.GIF, "GIF", "Loops in the gallery. Larger file size."),
             Triple(TwitterFormat.MP4, "MP4", "Smaller file size. Plays as a video."),
-            Triple(TwitterFormat.ASK, "Choose each time", "Pick GIF or MP4 when you tap Fix."),
+            Triple(TwitterFormat.ASK, "Choose each time", "Pick GIF or MP4 when you tap Fix. Fix all saves them as GIFs."),
         )
         items(options, key = { it.first.name }) { (format, title, detail) ->
             Row(
