@@ -7,6 +7,7 @@ import android.database.ContentObserver
 import android.app.Application
 import android.content.IntentSender
 import android.provider.MediaStore
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
@@ -260,9 +261,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val s = _state.value
         if (s.fixing || s.undoing != null || awaitingUndo != null || !r.canUndo) return
         awaitingUndo = r
-        val req = runCatching { MediaStore.createWriteRequest(ctx.contentResolver, r.undoUris) }.getOrElse {
+        val req = runCatching {
+            val original = r.originalUri
+            // Saved as GIF: Android's "restore from trash" prompt brings the MP4 back. The GIF is
+            // the app's own file, so it can go to the trash without asking.
+            if (r.isVideo && r.savedAs == SaveAs.GIF && original != null)
+                MediaStore.createTrashRequest(ctx.contentResolver, listOf(Uri.parse(original)), false)
+            else MediaStore.createWriteRequest(ctx.contentResolver, listOf(Uri.parse(r.uri)))
+        }.getOrElse {
             awaitingUndo = null
-            _state.update { it.copy(message = "Can't undo: the file is gone.") }
+            _state.update { s -> s.copy(message = "Couldn't undo: ${it.message ?: it.javaClass.simpleName}") }
             return
         }
         _state.update { it.copy(pendingRequest = req.intentSender) }

@@ -32,14 +32,12 @@ data class MediaItem(
     val kind: Kind = Kind.GIF_AS_JPG,
     /** Videos only: the length Android has on record (0 or null when it couldn't read the file). */
     val durationMs: Long? = null,
-    /** The app that saved it, when the file itself says so (Twitter's muxer tags its videos). */
-    val detectedSource: String? = null,
 ) {
     /** "Pictures/Reddit"; files on an SD card start with "SD card/". */
     val folderLabel: String get() = Sources.folderLabel(volume, relativePath)
 
-    /** "Twitter", "Reddit" or "Other". */
-    val source: String get() = Sources.label(detectedSource) ?: Sources.fromPath(relativePath)
+    /** "Twitter", "Reddit" or "Other", from the file's name and folder. */
+    val source: String get() = Sources.of(relativePath, name)
 
     val isVideo: Boolean get() = kind == Kind.BROKEN_VIDEO
 
@@ -49,25 +47,31 @@ data class MediaItem(
     val cacheKey: String get() = "$volume:$id:$size:$dateModified"
 }
 
-/** Where a file came from: Twitter, Reddit or Other. */
+/**
+ * Where a file came from: Twitter, Reddit or Other, going only by how it was saved. The Reddit
+ * app names its files "RDT_…"; otherwise the folder has to name the app. (Twitter's video tag
+ * isn't used: Twitter videos reposted on Reddit or saved from a browser carry it too.)
+ */
 object Sources {
     const val TWITTER = "Twitter"
     const val REDDIT = "Reddit"
     const val OTHER = "Other"
 
-    /** Twitter or Reddit if [text] (a folder, or a saved label) names one; null otherwise. */
-    fun label(text: String?): String? {
-        if (text == null) return null
-        val parts = text.lowercase().split('/', ' ', '_', '-', '.').filter { it.isNotBlank() }
+    fun of(folder: String, fileName: String): String = when {
+        fileName.startsWith("RDT_", ignoreCase = true) -> REDDIT
+        else -> fromFolder(folder) ?: OTHER
+    }
+
+    /** Twitter or Reddit if a folder name says so ("Download/Reddit downloads"); null otherwise. */
+    private fun fromFolder(folder: String): String? {
+        val names = folder.lowercase().split('/').filter { it.isNotBlank() }
+        val words = names.flatMap { it.split(' ', '_', '-', '.') }
         return when {
-            parts.any { "twitter" in it || it == "x" } -> TWITTER
-            parts.any { "reddit" in it } -> REDDIT
+            names.any { "reddit" in it } -> REDDIT
+            names.any { "twitter" in it } || words.any { it == "x" } -> TWITTER
             else -> null
         }
     }
-
-    /** From a folder such as "Download/TwitterDownloads". */
-    fun fromPath(path: String): String = label(path) ?: OTHER
 
     fun folderLabel(volume: String, relativePath: String): String {
         val parts = relativePath.split('/').filter { it.isNotBlank() }
@@ -277,7 +281,7 @@ object GifScanner {
         return out
     }
 
-    /** Whether a checked item needs fixing; for videos, also tags Twitter's. null = couldn't read it. */
+    /** Whether a checked item needs fixing. null = couldn't read it. */
     fun check(resolver: ContentResolver, item: MediaItem): MediaItem? = when (item.kind) {
         Kind.GIF_AS_JPG -> when (isGif(resolver, item.uri)) {
             true -> item
@@ -286,7 +290,7 @@ object GifScanner {
         }
         Kind.BROKEN_VIDEO -> when (val a = checkVideo(resolver, item.uri)) {
             null -> null
-            else -> if (a.fixable) item.copy(detectedSource = if (a.twitter) "Twitter" else null) else NOT_BROKEN
+            else -> if (a.fixable) item else NOT_BROKEN
         }
     }
 

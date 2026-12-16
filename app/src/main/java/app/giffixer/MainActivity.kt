@@ -80,6 +80,11 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
@@ -175,7 +180,7 @@ private fun readPermissions() =
     if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
     else arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
 
-/** Needed (with media management) for Android to skip its "Allowâ€¦?" prompt. Comes with photo access, no dialog. */
+/** Needed (with media management) for Android to skip its "Allow…?" prompt. Comes with photo access, no dialog. */
 private fun hasMediaLocation(ctx: Context) =
     ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_MEDIA_LOCATION) ==
         PackageManager.PERMISSION_GRANTED
@@ -252,6 +257,8 @@ fun GifFixerScreen(vm: MainViewModel) {
     val snackbar = remember { SnackbarHostState() }
     var showHistory by rememberSaveable { mutableStateOf(false) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
+    val picker = remember { SaveAsPicker() }
+    BackHandler(enabled = picker.key != null) { picker.key = null }
     var hasAccess by remember { mutableStateOf(hasReadAccess(ctx)) }
     val pager = rememberPagerState(pageCount = { 2 })
     val scope = rememberCoroutineScope()
@@ -291,7 +298,7 @@ fun GifFixerScreen(vm: MainViewModel) {
         if (r == SnackbarResult.ActionPerformed) vm.undoTrash(item)
     }
 
-    // Android's "Allow GIF Fixer to modifyâ€¦?" prompt can be skipped once media management is on.
+    // Android's "Allow GIF Fixer to modify…?" prompt can be skipped once media management is on.
     var canManageMedia by remember { mutableStateOf(MediaAccess.canManage(ctx)) }
     var offerManageMedia by remember { mutableStateOf(false) }
     var afterManageMedia by remember { mutableStateOf<(() -> Unit)?>(null) }
@@ -370,6 +377,7 @@ fun GifFixerScreen(vm: MainViewModel) {
     }
 
     Scaffold(
+        modifier = with(picker) { Modifier.closeOnTapOutside() },
         topBar = {
             TopAppBar(title = {
                 Row(verticalAlignment = Alignment.Bottom) {
@@ -402,7 +410,7 @@ fun GifFixerScreen(vm: MainViewModel) {
                             .padding(horizontal = 16.dp, vertical = 8.dp).height(42.dp),
                     ) {
                         val n = state.toFix.size
-                        Text(if (state.fixing) "Fixingâ€¦" else "Fix all $n ${noun(state.toFix.map { it.kind })}")
+                        Text(if (state.fixing) "Fixing…" else "Fix all $n ${noun(state.toFix.map { it.kind })}")
                     }
                 }
             }
@@ -437,7 +445,8 @@ fun GifFixerScreen(vm: MainViewModel) {
                 HorizontalPager(pager, Modifier.weight(1f).fillMaxWidth(), verticalAlignment = Alignment.Top) { page ->
                     when (page) {
                         0 -> ToFixList(state, vm, onOpen = { openMedia(ctx, it.uri, it.isVideo) },
-                            onFix = { item, saveAs -> askToFix(listOf(item), saveAs) }, onTrash = vm::requestTrash)
+                            onFix = { item, saveAs -> askToFix(listOf(item), saveAs) }, onTrash = vm::requestTrash,
+                            picker = picker)
                         else -> FixedList(state.fixedTab, state.gone, onOpen = { openMedia(ctx, Uri.parse(it.uri), it.isVideoFile) },
                             onClear = vm::clearFixedTab, since = state.fixedSince,
                             onUndo = if (state.undoEnabled) vm::requestUndo else null,
@@ -628,8 +637,8 @@ private fun StatusHeader(state: UiState) {
     val progress by animateFloatAsState(target, tween(if (target == 0f) 0 else 600), label = "scan")
     val scan = when {
         // Counts only when the scan is slow enough to read them (e.g. the first one).
-        state.scanning && state.slowScan && state.total > 0 -> "Checking ${state.checked} of ${state.total} filesâ€¦"
-        state.scanning -> "Scanningâ€¦"
+        state.scanning && state.slowScan && state.total > 0 -> "Checking ${state.checked} of ${state.total} files…"
+        state.scanning -> "Scanning…"
         state.scannedOnce -> {
             val j = state.jpgsChecked
             val v = state.videosChecked
@@ -737,20 +746,36 @@ private fun lastCheckFmt(ms: Long): String =
     if (android.text.format.DateUtils.isToday(ms)) DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(ms))
     else dateTimeFmt.format(Date(ms))
 
+/**
+ * "Choose each time": which Found row shows "Save as: GIF / MP4" in place of Fix. A tap anywhere
+ * outside that row, or Back, puts Fix back. Each row's place on screen is kept for that check (a
+ * row only reports its place when it moves, so it's kept for every row).
+ */
+private class SaveAsPicker {
+    var key by mutableStateOf<String?>(null)
+    val rows = HashMap<String, LayoutCoordinates>()
+    var screen: LayoutCoordinates? = null
+
+    /** Watches taps on the whole screen without taking them, so the tapped button still works. */
+    fun Modifier.closeOnTapOutside(): Modifier = onGloballyPositioned { screen = it }.pointerInput(key) {
+        val chosen = key ?: return@pointerInput
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            val row = rows[chosen]?.takeIf { it.isAttached }
+            val s = screen?.takeIf { it.isAttached }
+            if (row == null || s == null || !s.localBoundingBoxOf(row).contains(down.position)) key = null
+        }
+    }
+}
+
 @Composable
 private fun ToFixList(
     state: UiState, vm: MainViewModel, onOpen: (MediaItem) -> Unit,
     /** saveAs: chosen on the row ("Choose each time"), or null to use the setting. */
     onFix: (MediaItem, SaveAs?) -> Unit, onTrash: (MediaItem) -> Unit,
+    picker: SaveAsPicker,
 ) {
-    // "Choose each time": the row whose Fix button was tapped shows "Save as: GIF / MP4".
-    var choosing by rememberSaveable { mutableStateOf<String?>(null) }
-    BackHandler(enabled = choosing != null) { choosing = null } // back puts the Fix button back
-    // Tapping anywhere outside that row also puts the Fix button back.
-    // Each row's place on screen is looked up when the tap lands. (A row only reports its place
-    // when it moves, so it's kept for every row, not just the one being chosen for.)
-    val rowPlaces = remember { HashMap<String, LayoutCoordinates>() }
-    var listPlace by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var choosing by picker::key
     val ctx = LocalContext.current
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -767,28 +792,14 @@ private fun ToFixList(
     KeepAddedInView(list, state.toFix.map { it.uri.toString() })
     val newColor = Color(0xFF2E9E4F)
     // Clipped so the "X new" pill slides away behind the tabs instead of over them.
-    Box(
-        Modifier.fillMaxSize().clipToBounds()
-            .onGloballyPositioned { listPlace = it }
-            .pointerInput(choosing) {
-                val chosen = choosing ?: return@pointerInput
-                awaitEachGesture {
-                    // Watches taps without taking them, so a tap on another row's Fix still works.
-                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                    val row = rowPlaces[chosen]?.takeIf { it.isAttached }
-                    val box = listPlace?.takeIf { it.isAttached }
-                    val inside = row != null && box != null && box.localBoundingBoxOf(row).contains(down.position)
-                    if (!inside) choosing = null
-                }
-            }
-    ) {
+    Box(Modifier.fillMaxSize().clipToBounds()) {
     LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(vertical = 8.dp)) {
         if (state.toFix.isEmpty()) {
             item(key = "empty") {
                 EmptyNote(
                     modifier = Modifier.emptyAnimation(this),
                     text = when {
-                        state.scanning -> "Scanningâ€¦"
+                        state.scanning -> "Scanning…"
                         state.scannedOnce -> "Nothing to fix"
                         else -> ""
                     }
@@ -802,7 +813,7 @@ private fun ToFixList(
             )
             MediaRow(
                 modifier = Modifier.rowAnimation(this)
-                    .onGloballyPositioned { rowPlaces[key] = it },
+                    .onGloballyPositioned { picker.rows[key] = it },
                 highlight = newColor.copy(alpha = 0.28f * tint),
                 model = item.uri,
                 title = item.name,
@@ -810,9 +821,10 @@ private fun ToFixList(
                 problem = item.kind.label,
                 lines = listOf(
                     folderText(item.folderLabel),
-                    "${Formatter.formatShortFileSize(ctx, item.size)} Â· ${dateFmt.format(Date(item.galleryDateMillis))}",
+                    "${Formatter.formatShortFileSize(ctx, item.size)} · ${dateFmt.format(Date(item.galleryDateMillis))}",
                 ),
                 onClick = { onOpen(item) },
+                thumbnailOpens = true,
                 trailing = {
                     IconButton(onClick = { onTrash(item) }, enabled = !state.fixing) {
                         Icon(Icons.Outlined.Delete, contentDescription = "Move to trash",
@@ -916,7 +928,10 @@ private fun FixedList(
                 problem = r.kind.label,
                 lines = listOf(
                     folderText(r.folderLabel),
-                    "${Formatter.formatShortFileSize(ctx, r.size)} Â· ${dateFmt.format(Date(r.galleryDate))}",
+                    // "86 kB → 1.2 MB" when the size changed.
+                    r.oldSize?.takeIf { it != r.size }
+                        ?.let { "${Formatter.formatShortFileSize(ctx, it)} → ${Formatter.formatShortFileSize(ctx, r.size)}" }
+                        ?: Formatter.formatShortFileSize(ctx, r.size),
                     "${r.savedAsLabel?.let { "Saved as $it" } ?: "Fixed"} ${dateTimeFmt.format(Date(r.fixedAt))}",
                 ),
                 statusLine = status,
@@ -939,6 +954,17 @@ private fun FixedList(
                             Box(Modifier.width(FIX_SLOT), contentAlignment = Alignment.Center) {
                                 FilledTonalButton(onClick = { onUndo(r) }, enabled = !undoBusy,
                                     contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Undo") }
+                            }
+                        }
+                    }
+                    // Deleted, not fixed, or fixed before the app kept what Undo needs.
+                    onUndo != null -> {
+                        {
+                            Box(Modifier.width(FIX_SLOT), contentAlignment = Alignment.Center) {
+                                Text(
+                                    "Can't undo", style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center,
+                                )
                             }
                         }
                     }
@@ -1052,13 +1078,21 @@ private val FIX_SLOT = 72.dp
 /** "Save as:" over thin GIF and MP4 buttons stacked in the Fix button's spot once it's tapped. */
 @Composable
 private fun SaveAsChoice(enabled: Boolean, onPick: (SaveAs) -> Unit) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    Column(
+        // Tells the row it takes no height and is drawn centered over it, reaching into the row's
+        // padding, so the row stays the same size as with the Fix button.
+        Modifier.layout { m, c ->
+            val p = m.measure(c.copy(minHeight = 0, maxHeight = Constraints.Infinity))
+            layout(p.width, 0) { p.place(0, -p.height / 2) }
+        },
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
         Text("Save as:", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         listOf(SaveAs.GIF to "GIF", SaveAs.MP4 to "MP4").forEach { (format, label) ->
             FilledTonalButton(
                 onClick = { onPick(format) }, enabled = enabled,
                 contentPadding = PaddingValues(0.dp),
-                modifier = Modifier.fillMaxWidth().height(34.dp),
+                modifier = Modifier.fillMaxWidth().height(32.dp),
             ) { Text(label) }
         }
     }
@@ -1231,26 +1265,52 @@ private fun Modifier.rowAnimation(scope: LazyItemScope) = with(scope) {
 }
 
 /**
- * One-line file name. When [fitted], a name too long for the line is drawn smaller so all of it fits;
- * the line height stays the same, so the row doesn't change size.
+ * File name on one line. When [fitted], a name too long for the line is drawn smaller until all
+ * of it fits; if it still doesn't fit at [MIN_ONE_LINE_SP], it goes on two half-height lines.
+ * The title keeps the same height either way, so the row doesn't change size.
  */
 @Composable
 private fun FitTitle(text: String, fitted: Boolean, onCutOff: (Boolean) -> Unit) {
     val base = LocalTextStyle.current.copy(fontWeight = FontWeight.SemiBold)
+    val lineHeight = if (base.lineHeight.isSp) base.lineHeight else 24.sp
     val measurer = rememberTextMeasurer()
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
+    val density = LocalDensity.current
+    BoxWithConstraints(Modifier.fillMaxWidth().height(with(density) { lineHeight.toDp() })) {
         val maxWidth = constraints.maxWidth
-        val fullWidth = remember(text, base) {
-            measurer.measure(text, base, maxLines = 1, softWrap = false).size.width
-        }
-        val cutOff = fullWidth > maxWidth
+        fun fits(style: TextStyle, lines: Int) = !measurer.measure(
+            text, style, maxLines = lines, softWrap = lines > 1, overflow = TextOverflow.Clip,
+            constraints = Constraints(maxWidth = maxWidth),
+        ).let { it.hasVisualOverflow || (lines == 1 && it.size.width > maxWidth) }
+        val cutOff = remember(text, base, maxWidth) { !fits(base, 1) }
         LaunchedEffect(cutOff) { onCutOff(cutOff) }
-        val style = if (fitted && cutOff) {
-            base.copy(fontSize = base.fontSize * (maxWidth.toFloat() / fullWidth * 0.97f), lineHeight = base.lineHeight)
-        } else base
-        Text(text, style = style, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+        val (style, lines) = remember(text, base, maxWidth, fitted, cutOff) {
+            if (!fitted || !cutOff) return@remember base to 1
+            // Smaller on one line, half a point at a time.
+            var size = base.fontSize.value
+            while (size >= MIN_ONE_LINE_SP) {
+                val s = base.copy(fontSize = size.sp, lineHeight = lineHeight)
+                if (fits(s, 1)) return@remember s to 1
+                size -= 0.5f
+            }
+            // Two lines in the space of one; smaller still if needed.
+            val half = (lineHeight.value / 2).sp
+            size = half.value * 0.85f
+            var s = base.copy(fontSize = size.sp, lineHeight = half)
+            while (size > MIN_TWO_LINE_SP && !fits(s, 2)) {
+                size -= 0.5f
+                s = base.copy(fontSize = size.sp, lineHeight = half)
+            }
+            s to 2
+        }
+        Text(
+            text, style = style, maxLines = lines, softWrap = lines > 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.align(Alignment.CenterStart),
+        )
     }
 }
+
+private const val MIN_ONE_LINE_SP = 11f
+private const val MIN_TWO_LINE_SP = 7f
 
 @Composable
 private fun EmptyNote(text: String, modifier: Modifier = Modifier) {
@@ -1272,11 +1332,11 @@ private fun UpdateBanner(u: UpdateChecker.Update, onDismiss: () -> Unit) {
 
     fun start() {
         progress = 0f
-        status = "Downloadingâ€¦"
+        status = "Downloading…"
         scope.launch {
             try {
                 UpdateInstaller.downloadAndInstall(context, u.downloadUrl) { p -> progress = p }
-                status = "Installingâ€¦"
+                status = "Installing…"
             } catch (e: Exception) {
                 status = "Update failed: ${e.message}"
             }

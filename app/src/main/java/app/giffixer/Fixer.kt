@@ -36,6 +36,8 @@ data class FixRecord(
     val originalUri: String? = null,
     /** Repaired in place as MP4: a copy of the original file in app storage. For Undo. */
     val backup: String? = null,
+    /** Size before fixing ([size] is after). Not saved by versions before 1.2.3. */
+    val oldSize: Long? = null,
 ) {
     /** Undo can put the file back the way it was. */
     val canUndo: Boolean get() = ok && when {
@@ -44,8 +46,6 @@ data class FixRecord(
         else -> backup != null
     }
 
-    /** The files Undo changes (it needs permission for each). */
-    val undoUris: List<Uri> get() = listOfNotNull(uri, originalUri).map(Uri::parse)
 
     /** The file is a video now (a broken Twitter GIF kept as MP4). */
     val isVideoFile: Boolean get() = isVideo && savedAs != SaveAs.GIF
@@ -58,8 +58,8 @@ data class FixRecord(
     /** The folder without the "Internal storage/" older versions saved. */
     val folderLabel: String get() = Sources.shortFolder(folder)
 
-    /** Twitter, Reddit or Other; older entries saved other names ("Downloads"), so it's worked out again. */
-    val sourceLabel: String get() = Sources.label(source) ?: Sources.fromPath(folderLabel)
+    /** Twitter, Reddit or Other, worked out again from the name and folder (older entries saved guesses). */
+    val sourceLabel: String get() = Sources.of(folderLabel, oldName)
 
     fun toJson() = JSONObject()
         .put("uri", uri).put("oldName", oldName).put("newName", newName).put("folder", folder)
@@ -68,6 +68,7 @@ data class FixRecord(
         .put("kind", kind.name).put("source", source ?: JSONObject.NULL)
         .put("savedAs", savedAs?.name ?: JSONObject.NULL).put("note", note ?: JSONObject.NULL)
         .put("originalUri", originalUri ?: JSONObject.NULL).put("backup", backup ?: JSONObject.NULL)
+        .put("oldSize", oldSize ?: JSONObject.NULL)
 
     companion object {
         fun fromJson(o: JSONObject) = FixRecord(
@@ -83,6 +84,7 @@ data class FixRecord(
             note = if (o.isNull("note")) null else o.optString("note").ifEmpty { null },
             originalUri = if (o.isNull("originalUri")) null else o.optString("originalUri").ifEmpty { null },
             backup = if (o.isNull("backup")) null else o.optString("backup").ifEmpty { null },
+            oldSize = if (o.isNull("oldSize")) null else o.optLong("oldSize"),
         )
     }
 }
@@ -176,13 +178,15 @@ object Fixer {
             note = note,
             originalUri = originalUri,
             backup = backup?.path,
+            oldSize = item.size,
         )
     }
 
     /**
      * Puts a fixed file back the way it was: renames a GIF back to .jpg, writes the original MP4
      * back from its copy, or brings the original MP4 back from the trash and trashes the GIF.
-     * Returns the original file's uri. Caller must hold write access to [FixRecord.undoUris].
+     * Returns the original file's uri. Caller must first hold write access to the file, or for a
+     * GIF made from an MP4, have had Android restore the MP4 from the trash.
      */
     fun undo(ctx: Context, r: FixRecord): Uri {
         val resolver = ctx.contentResolver
@@ -200,8 +204,8 @@ object Fixer {
                 return uri
             }
             r.savedAs == SaveAs.GIF -> {
+                // Android's restore prompt has already brought the MP4 back from the trash.
                 val original = Uri.parse(r.originalUri ?: error("Can't undo this one"))
-                resolver.update(original, ContentValues().apply { put(MediaColumns.IS_TRASHED, 0) }, null, null)
                 check(GifScanner.queryOne(resolver, original) != null) { "The original MP4 is gone" }
                 trash(resolver, uri)
                 return original
@@ -349,6 +353,7 @@ object Fixer {
             error = if (ok) null else (error ?: "Android left the name as \"$finalName\""),
             kind = Kind.GIF_AS_JPG,
             source = item.source,
+            oldSize = item.size,
         )
     }
 }
