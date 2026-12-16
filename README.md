@@ -9,14 +9,18 @@ An Android app (Android 11+) that fixes two kinds of broken saves:
   though VLC plays them. The fix first rewrites the file's timing (every frame the same length,
   a finer clock); the video data is copied byte for byte. Then, per the setting:
   - **GIF** (default): a looping GIF is saved next to it and the MP4 goes to the trash.
-    GIFs are much larger (roughly 25-90x the MP4).
+    Every frame is stored whole with its own 256 colors; GIFs are much larger than the MP4.
   - **MP4**: the repaired video replaces the original. Small, but it plays as a video.
-  - **Choose each time**: tapping Fix shows "Save as: GIF / MP4".
+  - **WebP**: a looping animated WebP is saved next to it and the MP4 goes to the trash. Each
+    frame is a still WebP at quality 90 (Android can't make animated WebPs itself, so the app puts
+    the stills together). On the test files it matched the GIF's quality at 1/3 to 1/9 the size.
+  - **Choose each time**: tapping Fix shows "Save as: GIF / MP4 / WebP". Fix all saves as GIFs.
 
-  Either way the fixed file gets the original's modified date back, so it keeps its gallery spot.
+  Either way the fixed file gets the original's dates back, so it keeps its gallery spot.
 
-Each file shows where it came from (Twitter, Reddit, … worked out from its folder, or from the
-file itself for Twitter videos) and what was wrong with it.
+Each file shows where it came from: Reddit (an `RDT_` file name or a Reddit folder), Twitter
+(a Twitter or X folder), or Other. The file's contents aren't used, since Twitter's video tag
+also shows up on Twitter videos saved through other apps.
 
 - **Video scanning stays fast.** Only videos Android couldn't read (no length on record), plus any
   in a Twitter folder, are opened, and only their index (a few KB) is read.
@@ -28,7 +32,8 @@ file itself for Twitter videos) and what was wrong with it.
   in the gallery. Android asks once per batch: "Allow GIF Fixer to modify N photos?"
 - **Fixed tab** lists every fixed file, its old name, its folder, and whether the dates were kept.
   Tap any entry to open it.
-- **Settings tab** holds save alerts and the GIF/MP4 choice.
+- **Settings** (gear icon) holds save alerts, the Undo button for the Fixed tab (off by
+  default; it puts a fixed file back as it was), and the save format.
 - **Alerts (optional)** show a notification a few seconds after a GIF is saved as a JPG.
   Tapping it opens the app straight to the Allow prompt. This uses WorkManager content
   triggers, so nothing runs in the background between saves.

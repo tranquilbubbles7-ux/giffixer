@@ -244,7 +244,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun requestFix(items: List<MediaItem>, saveAs: SaveAs? = null) {
         if (items.isEmpty() || _state.value.fixing) return
         awaitingApproval = items
-        awaitingSaveAs = saveAs ?: if (_state.value.twitterFormat == TwitterFormat.MP4) SaveAs.MP4 else SaveAs.GIF
+        // "Choose each time" with no choice (Fix all) saves as GIF.
+        awaitingSaveAs = saveAs ?: when (_state.value.twitterFormat) {
+            TwitterFormat.MP4 -> SaveAs.MP4
+            TwitterFormat.WEBP -> SaveAs.WEBP
+            TwitterFormat.GIF, TwitterFormat.ASK -> SaveAs.GIF
+        }
         val req = MediaStore.createWriteRequest(ctx.contentResolver, items.map { it.uri })
         _state.update { it.copy(pendingRequest = req.intentSender) }
     }
@@ -263,9 +268,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         awaitingUndo = r
         val req = runCatching {
             val original = r.originalUri
-            // Saved as GIF: Android's "restore from trash" prompt brings the MP4 back. The GIF is
-            // the app's own file, so it can go to the trash without asking.
-            if (r.isVideo && r.savedAs == SaveAs.GIF && original != null)
+            // Saved as GIF or WebP: Android's "restore from trash" prompt brings the MP4 back. The
+            // new picture is the app's own file, so it can go to the trash without asking.
+            if (r.isVideo && r.savedAs?.isPicture == true && original != null)
                 MediaStore.createTrashRequest(ctx.contentResolver, listOf(Uri.parse(original)), false)
             else MediaStore.createWriteRequest(ctx.contentResolver, listOf(Uri.parse(r.uri)))
         }.getOrElse {

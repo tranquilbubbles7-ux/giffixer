@@ -42,16 +42,16 @@ data class FixRecord(
     /** Undo can put the file back the way it was. */
     val canUndo: Boolean get() = ok && when {
         !isVideo -> true
-        savedAs == SaveAs.GIF -> originalUri != null
+        savedAs?.isPicture == true -> originalUri != null
         else -> backup != null
     }
 
 
     /** The file is a video now (a broken Twitter GIF kept as MP4). */
-    val isVideoFile: Boolean get() = isVideo && savedAs != SaveAs.GIF
+    val isVideoFile: Boolean get() = isVideo && savedAs?.isPicture != true
 
-    /** "GIF" or "MP4" for broken Twitter GIFs, null otherwise. */
-    val savedAsLabel: String? get() = if (isVideo) (savedAs ?: SaveAs.MP4).name else null
+    /** "GIF", "MP4" or "WebP" for broken Twitter GIFs, null otherwise. */
+    val savedAsLabel: String? get() = if (isVideo) (savedAs ?: SaveAs.MP4).label else null
 
     val isVideo: Boolean get() = kind == Kind.BROKEN_VIDEO
 
@@ -90,7 +90,12 @@ data class FixRecord(
 }
 
 /** What a broken Twitter GIF is saved as. */
-enum class SaveAs { GIF, MP4 }
+enum class SaveAs(val label: String) {
+    GIF("GIF"), MP4("MP4"), WEBP("WebP");
+
+    /** Saved as a new picture next to the video (the video goes to the trash). */
+    val isPicture: Boolean get() = this != MP4
+}
 
 object Fixer {
     /** Caller must already hold write access (MediaStore.createWriteRequest). */
@@ -100,7 +105,7 @@ object Fixer {
     /**
      * First repairs the video's timing (see [Mp4Fix]) and checks that Android can read it. Then:
      * - MP4: writes the repaired video over the original (same gallery entry, same name).
-     * - GIF: turns it into a looping GIF saved next to it, and moves the original to the trash.
+     * - GIF or WebP: turns it into a looping picture saved next to it, and moves the original to the trash.
      * Either way the file's dates are set back to the original's, so it keeps its gallery spot.
      */
     private fun fixVideo(ctx: Context, item: MediaItem, saveAs: SaveAs): FixRecord {
@@ -137,14 +142,16 @@ object Fixer {
                         }
                         newSize = repaired.size.toLong()
                     }
-                    SaveAs.GIF -> {
-                        val gif = File(ctx.cacheDir, "gif-${item.id}.gif")
+                    SaveAs.GIF, SaveAs.WEBP -> {
+                        val gif = saveAs == SaveAs.GIF
+                        val ext = if (gif) "gif" else "webp"
+                        val picture = File(ctx.cacheDir, "picture-${item.id}.$ext")
                         try {
-                            GifMaker.make(tmp, gif)
-                            resultUri = saveGifNextTo(resolver, item, gif)
-                            newSize = gif.length()
+                            if (gif) GifMaker.make(tmp, picture) else WebpMaker.make(tmp, picture)
+                            resultUri = savePictureNextTo(resolver, item, picture, ext, "image/$ext", saveAs.label)
+                            newSize = picture.length()
                         } finally {
-                            gif.delete()
+                            picture.delete()
                         }
                         originalUri = item.uri.toString()
                         if (!trash(resolver, item.uri)) note = "Original MP4 kept"
@@ -184,9 +191,9 @@ object Fixer {
 
     /**
      * Puts a fixed file back the way it was: renames a GIF back to .jpg, writes the original MP4
-     * back from its copy, or brings the original MP4 back from the trash and trashes the GIF.
+     * back from its copy, or brings the original MP4 back from the trash and trashes the GIF or WebP.
      * Returns the original file's uri. Caller must first hold write access to the file, or for a
-     * GIF made from an MP4, have had Android restore the MP4 from the trash.
+     * GIF or WebP made from an MP4, have had Android restore the MP4 from the trash.
      */
     fun undo(ctx: Context, r: FixRecord): Uri {
         val resolver = ctx.contentResolver
@@ -203,7 +210,7 @@ object Fixer {
                 }
                 return uri
             }
-            r.savedAs == SaveAs.GIF -> {
+            r.savedAs?.isPicture == true -> {
                 // Android's restore prompt has already brought the MP4 back from the trash.
                 val original = Uri.parse(r.originalUri ?: error("Can't undo this one"))
                 check(GifScanner.queryOne(resolver, original) != null) { "The original MP4 is gone" }
@@ -224,11 +231,14 @@ object Fixer {
     }
 
     /**
-     * A new GIF in the same folder as the video. Android takes pictures only in DCIM/ and Pictures/
-     * (pictures collection) and Download/ (downloads collection); for any other folder, such as
-     * Movies/, it goes in Pictures/ under the same subfolders.
+     * A new GIF or WebP ([ext], [mime]) in the same folder as the video. Android takes pictures only
+     * in DCIM/ and Pictures/ (pictures collection) and Download/ (downloads collection); for any
+     * other folder, such as Movies/, it goes in Pictures/ under the same subfolders. [what] names it
+     * in error messages.
      */
-    private fun saveGifNextTo(resolver: ContentResolver, item: MediaItem, gif: File): Uri {
+    private fun savePictureNextTo(
+        resolver: ContentResolver, item: MediaItem, picture: File, ext: String, mime: String, what: String,
+    ): Uri {
         val parts = item.relativePath.split('/').filter { it.isNotBlank() }
         val top = parts.firstOrNull() ?: ""
         val images = MediaStore.Images.Media.getContentUri(item.volume)
@@ -238,12 +248,12 @@ object Fixer {
             top.equals("Download", true) -> listOf(MediaStore.Downloads.getContentUri(item.volume) to parts, pictures)
             else -> listOf(pictures)
         }
-        val name = item.name.substringBeforeLast('.', item.name) + ".gif"
+        val name = item.name.substringBeforeLast('.', item.name) + ".$ext"
         var uri: Uri? = null
         for ((collection, folder) in places) {
             val values = ContentValues().apply {
                 put(MediaColumns.DISPLAY_NAME, name)
-                put(MediaColumns.MIME_TYPE, "image/gif")
+                put(MediaColumns.MIME_TYPE, mime)
                 put(MediaColumns.RELATIVE_PATH, folder.joinToString("/") + "/")
                 put(MediaColumns.DATE_TAKEN, item.galleryDateMillis) // the time the gallery shows
                 put(MediaColumns.IS_PENDING, 1)
@@ -251,10 +261,10 @@ object Fixer {
             uri = runCatching { resolver.insert(collection, values) }.getOrNull()
             if (uri != null) break
         }
-        uri ?: error("Couldn't create the GIF")
+        uri ?: error("Couldn't create the $what")
         try {
-            resolver.openOutputStream(uri)?.use { out -> gif.inputStream().use { it.copyTo(out) } }
-                ?: error("Couldn't write the GIF")
+            resolver.openOutputStream(uri)?.use { out -> picture.inputStream().use { it.copyTo(out) } }
+                ?: error("Couldn't write the $what")
             resolver.update(uri, ContentValues().apply { put(MediaColumns.IS_PENDING, 0) }, null, null)
         } catch (e: Exception) {
             runCatching { resolver.delete(uri, null, null) }

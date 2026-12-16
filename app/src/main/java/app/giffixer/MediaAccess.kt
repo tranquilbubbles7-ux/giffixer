@@ -19,7 +19,7 @@ object MediaAccess {
 }
 
 /** How broken Twitter GIFs are saved. */
-enum class TwitterFormat { GIF, MP4, ASK }
+enum class TwitterFormat { GIF, MP4, WEBP, ASK }
 
 object Settings {
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("ui", Context.MODE_PRIVATE)

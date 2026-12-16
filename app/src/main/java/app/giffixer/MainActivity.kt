@@ -117,6 +117,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
@@ -367,10 +368,6 @@ fun GifFixerScreen(vm: MainViewModel) {
     fun setAlerts(on: Boolean) {
         if (on && Build.VERSION.SDK_INT >= 33) notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         else vm.setWatch(on)
-        scope.launch {
-            snackbar.currentSnackbarData?.dismiss()
-            snackbar.showSnackbar(if (on) "Save alerts on" else "Save alerts off")
-        }
     }
 
     Scaffold(
@@ -822,10 +819,12 @@ private fun ToFixList(
                         targetState = choosing == key,
                         modifier = Modifier.width(FIX_SLOT),
                         contentAlignment = Alignment.Center,
+                        // The same quick timing both ways. The slot's size jumps (no size animation),
+                        // so nothing lags behind the fade.
                         transitionSpec = {
-                            (fadeIn(tween(220, delayMillis = 60)) + scaleIn(tween(220, delayMillis = 60), initialScale = 0.85f)) togetherWith
-                                (fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.85f)) using
-                                SizeTransform(clip = false) // the Save as stack reaches past its slot
+                            (fadeIn(tween(150)) + scaleIn(tween(150), initialScale = 0.85f)) togetherWith
+                                (fadeOut(tween(150)) + scaleOut(tween(150), targetScale = 0.85f)) using
+                                SizeTransform(clip = false) { _, _ -> snap() } // the Save as stack reaches past its slot
                         },
                         label = "saveAs",
                     ) { showChoice ->
@@ -1065,14 +1064,17 @@ private fun MediaRow(
         }
         trailing?.invoke()
     }
-    HorizontalDivider(Modifier.padding(start = 92.dp))
+    HorizontalDivider()
     }
 }
 
 /** Width of the Fix button's spot, shared by the Save as choice. */
 private val FIX_SLOT = 72.dp
 
-/** "Save as:" over thin GIF and MP4 buttons stacked in the Fix button's spot once it's tapped. */
+/**
+ * "Save as:" over thin GIF, MP4 and WebP buttons stacked in the Fix button's spot once it's tapped.
+ * Sized to fit the row's full height (about 94dp with its padding): 14 + 3 x 25 + 3 x 1.
+ */
 @Composable
 private fun SaveAsChoice(enabled: Boolean, onPick: (SaveAs) -> Unit) {
     Column(
@@ -1082,15 +1084,18 @@ private fun SaveAsChoice(enabled: Boolean, onPick: (SaveAs) -> Unit) {
             val p = m.measure(c.copy(minHeight = 0, maxHeight = Constraints.Infinity))
             layout(p.width, 0) { p.place(0, -p.height / 2) }
         },
-        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp),
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(1.dp),
     ) {
-        Text("Save as:", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        listOf(SaveAs.GIF to "GIF", SaveAs.MP4 to "MP4").forEach { (format, label) ->
+        Text(
+            "Save as:", style = MaterialTheme.typography.labelSmall.copy(lineHeight = 14.sp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        SaveAs.entries.forEach { format ->
             FilledTonalButton(
                 onClick = { onPick(format) }, enabled = enabled,
                 contentPadding = PaddingValues(0.dp),
-                modifier = Modifier.fillMaxWidth().height(32.dp),
-            ) { Text(label) }
+                modifier = Modifier.fillMaxWidth().height(25.dp),
+            ) { Text(format.label, style = MaterialTheme.typography.labelMedium) }
         }
     }
 }
@@ -1117,16 +1122,13 @@ private fun SettingsScreen(
 }
 
 @Composable
-private fun SwitchSetting(title: String, detail: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+private fun SwitchSetting(title: String, checked: Boolean, onChange: (Boolean) -> Unit) {
     Row(
         Modifier.fillMaxWidth().clickable { onChange(!checked) }
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge)
-            Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
+        Text(title, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
         Spacer(Modifier.width(12.dp))
         Switch(checked = checked, onCheckedChange = onChange)
     }
@@ -1138,8 +1140,8 @@ private fun SettingsList(
 ) {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp)) {
         item {
-            SwitchSetting("Save alerts", "Notify when a broken GIF is saved.", state.watchEnabled, onAlerts)
-            SwitchSetting("Undo button", "Show Undo on fixed GIFs to put them back as they were.", state.undoEnabled, onUndo)
+            SwitchSetting("Notify when a broken GIF is saved", state.watchEnabled, onAlerts)
+            SwitchSetting("Undo button for Fixed GIFs", state.undoEnabled, onUndo)
             HorizontalDivider()
         }
         item {
@@ -1153,7 +1155,8 @@ private fun SettingsList(
         val options = listOf(
             Triple(TwitterFormat.GIF, "GIF", "Loops in the gallery. Larger file size."),
             Triple(TwitterFormat.MP4, "MP4", "Smaller file size. Plays as a video."),
-            Triple(TwitterFormat.ASK, "Choose each time", "Pick GIF or MP4 when you tap Fix. Fix all saves them as GIFs."),
+            Triple(TwitterFormat.WEBP, "WebP", "Loops in the gallery. Smaller than GIF."),
+            Triple(TwitterFormat.ASK, "Choose each time", "Pick GIF, MP4 or WebP when you tap Fix. Fix all saves as GIFs."),
         )
         items(options, key = { it.first.name }) { (format, title, detail) ->
             Row(
